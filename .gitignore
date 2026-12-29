@@ -1,0 +1,24 @@
+# Build output
+/target/
+
+# External reference repo (cloned separately, do not vendor)
+/reference/
+
+# Generated captures, diffs, renders, and logs
+/wetline_4k.mp4
+/wetline_4k.wav
+/film_4k_smoke/
+/film_4k_frames/
+/bevy_captures/
+/diff_captures/
+/bevy_film_captures/
+/ref_captures/
+/*.log
+/_scout_*
+
+# Local runtime preferences
+/wetline_settings.json
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
