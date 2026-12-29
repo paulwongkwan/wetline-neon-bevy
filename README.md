@@ -24,8 +24,8 @@ A complete, standalone Rust / Bevy `0.20.1` port of [`RemakeBench/wetline-gpt-6.
 [![Watch the 4K Bevy Film on YouTube](docs/images/youtube_thumb.jpg)](https://youtu.be/1WuZ1G5E6G0)
 
 - **Watch on YouTube:** [https://youtu.be/1WuZ1G5E6G0](https://youtu.be/1WuZ1G5E6G0)
-- **Play / Download 1080p MP4 in repo (`24.2 MiB`):** [`docs/media/wetline_1080p.mp4`](docs/media/wetline_1080p.mp4) — H.264 `1920×1080`, `30 fps`, `yuv420p`, `48 kHz` stereo AAC (`128 kbps`), `45.000 s` exact.
-- **Download true 4K MP4 (`619.7 MiB`):** [`wetline_4k.mp4` (Release `v1.0.0`)](https://github.com/paulwongkwan/wetline-neon-bevy/releases/tag/v1.0.0) — H.264 High Level `5.1`, `3840×2160`, `30/1 fps`, BT.709 `yuv420p`, `48 kHz` stereo AAC (`255.7 kbps`), `1,350` frames exact.
+- **Play / Download 1080p MP4 in repo (`24.2 MiB`):** [`docs/media/wetline_1080p.mp4`](docs/media/wetline_1080p.mp4) — H.264 `1920×1080`, `30 fps`, `yuv420p`, `48 kHz` stereo AAC (`128 kbps`), `45.000 s` exact (also attached to [Release `v1.0.0`](https://github.com/paulwongkwan/wetline-neon-bevy/releases/tag/v1.0.0)).
+- **True 4K (`3840×2160`) export:** Run `--film --frames 1-1350 --resolution 3840x2160 --export-wav wetline_4k.wav --export-mp4 wetline_4k.mp4 --exit-after` to reproduce the `619.7 MiB` BT.709 H.264 High Level `5.1` master locally (or watch online on YouTube above).
 
 | Beat | Frames | Time | Shot / Breakdown Pass |
 | :---: | :---: | :---: | :--- |
