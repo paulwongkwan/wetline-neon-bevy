@@ -22,31 +22,39 @@ use std::sync::{Arc, OnceLock};
 use bevy::app::AppExit;
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::RenderTarget;
+use bevy::core_pipeline::prepass::ViewPrepassTextures;
 use bevy::core_pipeline::schedule::{Core3d, Core3dSystems};
 use bevy::core_pipeline::tonemapping::tonemapping;
 use bevy::image::{ImageFilterMode, ImageSampler, ImageSamplerDescriptor};
 use bevy::prelude::*;
 use bevy::render::extract_resource::{ExtractResource, ExtractResourcePlugin};
 use bevy::render::render_asset::RenderAssets;
-use bevy::render::render_resource::binding_types::{sampler, texture_2d, uniform_buffer};
+use bevy::render::render_resource::binding_types::{
+    sampler, texture_2d, texture_2d_multisampled, uniform_buffer,
+};
 use bevy::render::render_resource::{
     AddressMode, BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries,
-    BufferInitDescriptor, BufferUsages, CachedRenderPipelineId, ColorTargetState, ColorWrites,
-    Extent3d, FilterMode, FragmentState, LoadOp, MipmapFilterMode, Operations, PipelineCache,
-    PrimitiveState, RenderPassColorAttachment, RenderPassDescriptor, RenderPipelineDescriptor,
-    Sampler, SamplerBindingType, SamplerDescriptor, ShaderStages, ShaderType, StoreOp,
+    BlendComponent, BlendFactor, BlendOperation, BlendState, BufferInitDescriptor, BufferUsages,
+    CachedRenderPipelineId, ColorTargetState, ColorWrites, Extent3d, FilterMode, FragmentState,
+    LoadOp, MipmapFilterMode, Operations, PipelineCache, PrimitiveState,
+    RenderPassColorAttachment, RenderPassDescriptor, RenderPipelineDescriptor, Sampler,
+    SamplerBindingType, SamplerDescriptor, ShaderStages, ShaderType, StoreOp, Texture,
     TextureDescriptor, TextureDimension, TextureFormat, TextureSampleType, TextureUsages,
     TextureView, TextureViewDescriptor, VertexState,
 };
 use bevy::render::renderer::{RenderContext, RenderDevice, ViewQuery};
 use bevy::render::texture::GpuImage;
 use bevy::render::view::screenshot::{Screenshot, ScreenshotCaptured};
-use bevy::render::view::ViewTarget;
+use bevy::render::view::{Msaa, ViewDepthStencilTexture, ViewTarget};
 use bevy::render::{RenderApp, RenderStartup};
 use bytemuck::{Pod, Zeroable};
+use half::f16;
 
 use crate::car::CarViewOverride;
-use crate::post_and_passes::{MainCamera, RenderReadiness, StudioWireframeOverlay};
+use crate::post_and_passes::{
+    FilmAovMode, FilmRenderOverride, MainCamera, RenderReadiness, StudioWireframeOverlay,
+    WetOpticsSettings,
+};
 use crate::types::{
     CameraView, CarState, FILM_BEAT_ENDS, FILM_FPS, FILM_TOTAL_FRAMES, FilmConfig, GameMode,
     ReplayPass, STAGE_FILM_START_S, Settings, WheelState,
@@ -868,7 +876,7 @@ fn sample_game_road(s_game: f64, d: f64) -> (f64, f64, f64, f64) {
 }
 
 /// Convert `FilmDrive` (+ optional `StudioRigState`) into shared Bevy `CarState` at `s_game = 2500 + s_film`.
-pub fn film_drive_to_car_state(t: f32, frame: u32, view: FilmView) -> CarState {
+pub fn film_drive_to_car_state(t: f32, rig_time: f32, view: FilmView) -> CarState {
     let d = drive(t);
     let s_game = STAGE_FILM_START_S + d.distance as f64;
     let lat = d.lateral_offset as f64;
@@ -887,7 +895,7 @@ pub fn film_drive_to_car_state(t: f32, frame: u32, view: FilmView) -> CarState {
 
     let mut wheels = [WheelState::default(); 4];
     if view == FilmView::Chassis {
-        let rig = StudioRigState::at_frame(frame);
+        let rig = StudioRigState::at_rig_time(rig_time);
         let front_load = rig.tire(1.22);
         let rear_load = rig.tire(-1.22);
         y = rig.body_heave as f64;
@@ -1259,16 +1267,20 @@ pub struct FilmBeatPlan {
     pub beat: u32,
     pub time: f32,
     pub car_time: f32,
+    pub rig_time: f32,
     pub view: FilmView,
     pub camera: FilmCamera,
     pub replay_pass: ReplayPass,
+    pub aov_mode: FilmAovMode,
     pub studio: f32,
     pub overcast: f32,
+    pub exposure: f32,
     pub fade: f32,
     pub wipe: f32,
     pub glass_cyan: f32,
     pub ground_water: f32,
     pub title_dim: f32,
+    pub instantaneous: bool,
     pub plane: [Vec3; 4],
     pub mount_uv: Vec2,
     pub uniforms: FilmCompositorUniforms,
@@ -1277,8 +1289,20 @@ pub struct FilmBeatPlan {
 /// Compute the complete 1:1 beat, camera, pass, card geometry, and shader uniforms for frame `1..=1350`.
 pub fn plan_frame(frame: u32, width: u32, height: u32, clay: bool) -> FilmBeatPlan {
     let f = frame.clamp(1, FILM_TOTAL_FRAMES);
+    plan_frame_at_time(f, seconds(f), width, height, clay)
+}
+
+/// Compute `FilmBeatPlan` for frame `1..=1350` evaluated at shutter-subframe timestamp `t_eval`.
+pub fn plan_frame_at_time(
+    frame: u32,
+    t_eval: f32,
+    width: u32,
+    height: u32,
+    clay: bool,
+) -> FilmBeatPlan {
+    let f = frame.clamp(1, FILM_TOTAL_FRAMES);
     let beat = beat_for_frame(f);
-    let t = seconds(f);
+    let t = t_eval;
     let w_f = width.max(1) as f32;
     let h_f = height.max(1) as f32;
 
@@ -1295,6 +1319,7 @@ pub fn plan_frame(frame: u32, width: u32, height: u32, clay: bool) -> FilmBeatPl
     let mut title_dim_luma = 0.0_f32;
     let mut title_opacity = 0.0_f32;
     let mut car_time = t;
+    let rig_time = if f >= 871 { (t - 29.0).max(-1.0) } else { -1.0 };
 
     let mut card_params = Vec4::ZERO;
     let mut card_size = Vec4::ZERO;
@@ -1313,7 +1338,7 @@ pub fn plan_frame(frame: u32, width: u32, height: u32, clay: bool) -> FilmBeatPl
     let mut rebuild_params = Vec4::ZERO;
     let mut rebuild_key = Vec3::Y;
 
-    let (view, camera, replay_pass) = if f <= 390 || f >= 1111 {
+    let (view, camera, replay_pass, aov_mode) = if f <= 390 || f >= 1111 {
         mode = 0;
         overcast = 1.0;
         if f >= 1111 && !clay {
@@ -1332,26 +1357,31 @@ pub fn plan_frame(frame: u32, width: u32, height: u32, clay: bool) -> FilmBeatPl
         }
         let pass = if clay {
             ReplayPass::Clay
-        } else if glass_cyan > 0.35 {
-            ReplayPass::Droplets
-        } else if ground_water > 0.35 {
-            ReplayPass::Road
         } else {
             ReplayPass::Regular
         };
-        (FilmView::Onboard, cam_aboard(t), pass)
+        let aov = if clay {
+            FilmAovMode::SelectiveClayBeat4
+        } else {
+            FilmAovMode::None
+        };
+        (FilmView::Onboard, cam_aboard(t), pass, aov)
     } else if f <= 690 {
         mode = 1;
         studio = 1.0;
         overcast = 1.0 - ease(13.0, 15.33, t);
         let freeze = f <= 480;
         let plate_frame = if freeze { 390 } else { f - 90 };
-        car_time = seconds(plate_frame);
+        car_time = if freeze {
+            seconds(390)
+        } else {
+            (t - 3.0).max(0.0)
+        };
         if !clay && t < 16.0 {
             flags |= 2u32; // card_passes (5-band sweep)
         }
         let outside = cam_rig(t + 1.0 / 150.0);
-        let inside = cam_aboard(car_time + 0.5 * ROAD_SHUTTER);
+        let inside = cam_aboard(seconds(plate_frame) + 0.5 * ROAD_SHUTTER);
         let proj_cam = FilmProject::new(outside);
         let proj_rec = FilmProject::new(inside);
 
@@ -1395,7 +1425,12 @@ pub fn plan_frame(frame: u32, width: u32, height: u32, clay: bool) -> FilmBeatPl
         } else {
             ReplayPass::Orbit
         };
-        (FilmView::Rig, cam_rig(t), pass)
+        let aov = if clay {
+            FilmAovMode::SelectiveClayBeat4
+        } else {
+            FilmAovMode::None
+        };
+        (FilmView::Rig, cam_rig(t), pass, aov)
     } else if f <= 870 {
         mode = 2;
         studio = 1.0;
@@ -1406,21 +1441,21 @@ pub fn plan_frame(frame: u32, width: u32, height: u32, clay: bool) -> FilmBeatPl
             ease(26.18, 27.64, t)
         };
         let cam = if gauge { cam_binnacle(t) } else { cam_hand(t) };
-        let pass = if clay || wipe < 0.01 {
-            ReplayPass::Clay
+        let (pass, aov) = if clay || wipe <= 0.001 {
+            (ReplayPass::Orbit, FilmAovMode::SelectiveClayBeat4)
         } else {
-            ReplayPass::Orbit
+            (ReplayPass::Orbit, FilmAovMode::None)
         };
-        (FilmView::Macro, cam, pass)
+        (FilmView::Macro, cam, pass, aov)
     } else if f <= 1050 {
         mode = 3;
         studio = 1.0;
-        let pass = if clay {
-            ReplayPass::Clay
+        let aov = if clay {
+            FilmAovMode::SelectiveClayBeat4
         } else {
-            ReplayPass::Orbit
+            FilmAovMode::SelectiveClayBeat5
         };
-        (FilmView::Chassis, cam_chassis(t), pass)
+        (FilmView::Chassis, cam_chassis(t), ReplayPass::Orbit, aov)
     } else {
         // Beat 6a: F1051..=1110 (Stage Rebuild)
         mode = 4;
@@ -1434,21 +1469,23 @@ pub fn plan_frame(frame: u32, width: u32, height: u32, clay: bool) -> FilmBeatPl
         let lift = 1.0 - ease(35.18, 35.81, t);
         rebuild_key = drive(t).world.dir(Vec3::new(0.44, -0.35, 0.82)).normalize_or_zero();
         rebuild_params = Vec4::new(cover, paint, range, lift);
-        let view = if cover >= 0.5 {
+        let view = if cover >= 0.999 {
             FilmView::Onboard
         } else {
             FilmView::Rebuild
         };
-        let pass = if clay {
-            ReplayPass::Clay
-        } else if cover < 0.25 {
-            ReplayPass::Wireframe
-        } else if paint < 0.35 {
-            ReplayPass::Clay
+        let (pass, aov) = if clay {
+            (ReplayPass::Regular, FilmAovMode::SelectiveClayBeat4)
+        } else if t < 35.75 {
+            (ReplayPass::Regular, FilmAovMode::WireframeLattice)
+        } else if cover < 0.999 {
+            (ReplayPass::Regular, FilmAovMode::SelectiveClayBeat5)
+        } else if paint <= 0.001 {
+            (ReplayPass::Regular, FilmAovMode::SelectiveClayBeat4)
         } else {
-            ReplayPass::Regular
+            (ReplayPass::Regular, FilmAovMode::None)
         };
-        (view, cam, pass)
+        (view, cam, pass, aov)
     };
 
     let uniforms = FilmCompositorUniforms {
@@ -1473,18 +1510,431 @@ pub fn plan_frame(frame: u32, width: u32, height: u32, clay: bool) -> FilmBeatPl
         beat,
         time: t,
         car_time,
+        rig_time,
         view,
         camera,
         replay_pass,
+        aov_mode,
         studio,
         overcast,
+        exposure: 1.0,
         fade,
         wipe,
         glass_cyan,
         ground_water,
         title_dim,
+        instantaneous: false,
         plane,
         mount_uv,
+        uniforms,
+    }
+}
+
+// ============================================================================
+// 6b. Exact 297 Survey Inspection Plates (`reference/src/film_survey.hpp`)
+// ============================================================================
+
+#[derive(Debug, Clone, Copy)]
+pub struct SurveyPlate {
+    pub view: FilmView,
+    pub time: f32,
+    pub eye: [f32; 3],
+    pub aim: [f32; 3],
+    pub vfov: f32,
+    pub instantaneous: bool,
+    pub bracket_of: u16,
+    pub material_gain: f32,
+}
+
+pub const SURVEY_PLATES: [SurveyPlate; 297] = [
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [-3.6, 3.7, 1.4], aim: [-6.71, 9.49, 0.5], vfov: 34.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [-8.1, 6.95, 1.28], aim: [-9.12, 8.49, 0.93], vfov: 36.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [0.65, 2.35, 1.24], aim: [4.80, 6.88, 2.08], vfov: 56.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [1.72, 2.61, 0.77], aim: [3.55, 4.26, 0.09], vfov: 32.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 2.8, eye: [1.52, 11.68, 1.24], aim: [2.61, 14.49, 1.07], vfov: 34.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 9.06667, eye: [-0.78, 0.43, 1.85], aim: [1.52, 6.07, -0.09], vfov: 39.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Macro, time: 1159.0 / 30.0, eye: [-0.309, -0.101, 1.105], aim: [-0.344, 0.276, 0.847], vfov: 54.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Macro, time: 340.0 / 30.0, eye: [-0.309, -0.101, 1.105], aim: [-0.344, 0.276, 0.847], vfov: 54.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Macro, time: 251.0 / 30.0, eye: [-0.309, -0.101, 1.105], aim: [-0.344, 0.276, 0.847], vfov: 54.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [0.12, 0.168, 1.225], aim: [-0.342, -0.295, 1.192], vfov: 34.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [-0.344, 0.206, 0.84], aim: [-0.344, -0.052, 0.648], vfov: 53.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [0.188, 0.018, 0.637], aim: [0.532, 0.073, 0.298], vfov: 42.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [0.425, -0.083, 0.546], aim: [0.013, 0.081, 0.49], vfov: 52.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Rig, time: 2.8, eye: [0.31, -0.240, 1.185], aim: [0.078, -0.589, 1.315], vfov: 38.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Rig, time: 2.8, eye: [-0.435, 1.915, 0.251], aim: [-0.537, 1.218, 0.382], vfov: 50.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [0.108, 0.093, 0.965], aim: [-0.188, 0.275, 0.89], vfov: 32.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [0.102, -0.229, 0.864], aim: [0.23, 0.488, 0.733], vfov: 36.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Rig, time: 2.8, eye: [0.025, -2.08, 0.31], aim: [0.514, -1.22, 0.42], vfov: 45.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [-0.344, 0.377, 0.588], aim: [-0.356, 0.595, 0.33], vfov: 47.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [-0.28, 0.052, 1.184], aim: [-0.627, 0.221, 1.38], vfov: 36.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 0., eye: [1.51, 2.08, 1.38], aim: [5.71, 2.45, 2.62], vfov: 56.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 4.3, eye: [1.86, 7.56, 2.14], aim: [-4.39, 8.43, 2.31], vfov: 54.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 2.8, eye: [-2.43, 5.96, 1.12], aim: [-4.69, 4.33, 0.33], vfov: 41.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 2.8, eye: [2.05, 3.18, 0.86], aim: [2.67, 4.60, 0.57], vfov: 52.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [-3.58, 15.89, 1.05], aim: [-3.25, 13.93, 0.65], vfov: 37.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [2.38, -1.07, 1.21], aim: [3.74, 0.55, -0.33], vfov: 49.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [3.61, 3.46, 0.81], aim: [4.48, 3.98, 0.21], vfov: 48.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [2.54, 3.42, 0.69], aim: [3.32, 3.81, 0.184], vfov: 41.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [-2.54, 7.42, 0.75], aim: [-2.93, 8.11, 0.605], vfov: 28.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Rig, time: 2.8, eye: [-0.33, 2.12, 0.41], aim: [-0.508, 1.204, 0.49], vfov: 47.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Rig, time: 2.8, eye: [0.205, -2.098, 0.393], aim: [0.49, -1.19, 0.468], vfov: 47.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Rig, time: 2.8, eye: [-1.31, 1.068, 0.345], aim: [-0.748, 1.194, 0.313], vfov: 47.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Rig, time: 2.8, eye: [-0.548, 1.086, 0.442], aim: [-0.716, 1.132, 0.352], vfov: 43.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Chassis, time: 890.0 / 30.0, eye: [-0.968, 1.81, 0.154], aim: [-0.747, 1.252, 0.226], vfov: 55.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Rig, time: 2.8, eye: [-0.655, 1.298, 0.475], aim: [-0.7185, 1.249, 0.454], vfov: 47.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [-0.635, 0.126, 0.714], aim: [-0.412, -0.086, 0.606], vfov: 47.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [-0.912, -0.21, 0.297], aim: [-0.592, -0.218, 0.307], vfov: 44.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [-0.324, 0.167, 1.064], aim: [-0.356, -0.148, 0.916], vfov: 55.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [-0.555, 0.046, 1.073], aim: [-0.45, -0.152, 0.944], vfov: 54.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [-0.905, 0.35, 1.053], aim: [-0.62, -0.235, 0.89], vfov: 43.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [0.279, 0.041, 1.074], aim: [0.341, 0.754, 0.84], vfov: 22.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [-0.301, 0.385, 0.435], aim: [-0.358, 0.685, 0.363], vfov: 47.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [0.296, 0.147, 0.505], aim: [0.52, 0.30, 0.345], vfov: 33.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Onboard, time: 2.8, eye: [0.012, -0.075, 0.881], aim: [0.713, 0.13, 0.528], vfov: 51.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 9.06667, eye: [1.87, 0.47, 0.195], aim: [1.23, 0.94, -0.135], vfov: 35.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [-3.94808, 9.9046, 1.17362], aim: [-4.40368, 10.5175, 0.73378], vfov: 27.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 2.8, eye: [-3.849, 1.857, 0.081], aim: [-4.55, 1.653, -0.268], vfov: 34.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 2.8, eye: [2.277646, 4.262975, 0.706820], aim: [2.524533, 4.560387, 0.659268], vfov: 28.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 2.8, eye: [2.228813, 4.283024, 0.055061], aim: [2.523605, 4.594439, -0.182444], vfov: 28.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 2.8, eye: [1.655, 16.69, 1.552], aim: [2.65, 14.55, 0.666], vfov: 42.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [-2.237251, 12.273773, 1.013998], aim: [-3.199884, 13.916186, 0.658596], vfov: 27.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 7.666667, eye: [-1.233381, 3.824237, 1.427198], aim: [-2.362323, 5.503326, 1.104206], vfov: 27.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 7.666667, eye: [-1.989530, 7.365610, 1.593520], aim: [-2.380888, 5.590264, 1.108289], vfov: 31.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 0., eye: [3.34, 2.22, 2.27], aim: [5.71, 2.45, 3.13], vfov: 35.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [24.61, 4.62, 2.17], aim: [27.22, 4.13, 2.83], vfov: 35.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 4.3, eye: [-2.56, 7.67, 2.62], aim: [-4.19, 8.47, 2.59], vfov: 29.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [4.45, 5.63, 1.42], aim: [4.77, 6.82, 1.30], vfov: 48.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [5.42, 6.89, 1.18], aim: [5.54, 7.35, 1.135], vfov: 34.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 4.3, eye: [-33.5455, 10.1336, 1.393], aim: [-34.02, 8.988, 1.236], vfov: 49.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [2.66, 8.38, 2.56], aim: [3.258, 8.535, 1.846], vfov: 33.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [2.2, 6.66, 0.145], aim: [2.613, 6.52, 0.003], vfov: 27.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [3.835, 3.580, 0.955], aim: [3.798, 3.873, 0.582], vfov: 34.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [2.880, 3.630, 0.818], aim: [3.076, 3.448, 0.429], vfov: 34.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [3.998, 3.635, 0.495], aim: [4.331, 3.859, 0.262], vfov: 39.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [4.062, 3.731, 0.488], aim: [4.413, 3.87, 0.303], vfov: 32.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [4.12, 4.32, 0.393], aim: [4.348, 4.45, 0.086], vfov: 32.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [3.85183, 3.59514, 0.26622], aim: [3.678, 3.582, 0.014], vfov: 23.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [3.67983, 3.76714, 0.26622], aim: [3.660, 3.584, 0.014], vfov: 16.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [-0.604, 0.367, 0.698], aim: [-0.482, 0.527, 0.82], vfov: 36.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [0.135, 0.234, 0.445], aim: [0.062, 0.459, 0.614], vfov: 38.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [-0.269, 0.480, 0.945], aim: [-0.174, 0.306, 0.867], vfov: 35.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [-1.037, 0.124, 0.808], aim: [-0.58, -0.067, 0.822], vfov: 49.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [-0.850, -0.016, 1.148], aim: [-0.490, -0.236, 1.047], vfov: 39.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [-0.398, 0.001, 1.034], aim: [-0.442, -0.122, 0.98], vfov: 42.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [-0.623, 0.288, 0.48], aim: [-0.593, 0.549, 0.55], vfov: 30.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [-0.641, -0.601, 0.299], aim: [-0.563, -0.407, 0.243], vfov: 48.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [-0.344, 0.188, 0.871], aim: [-0.344, -0.090, 0.754], vfov: 62.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [-0.689, -0.142, 0.451], aim: [-0.594, -0.227, 0.374], vfov: 45.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [-0.324, 0.127, 0.258], aim: [-0.344, 0.001, 0.247], vfov: 39.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Onboard, time: 2.8, eye: [0.11, 0.096, 0.893], aim: [0.743, -0.016, 0.549], vfov: 54.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Onboard, time: 0.557, eye: [0.30, 1.16, 0.942], aim: [0.075, 0.891, 0.898], vfov: 23.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Onboard, time: 0.417, eye: [-0.416, 1.30, 1.485], aim: [-0.248, 0.742, 1.021], vfov: 34.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Onboard, time: 0.557, eye: [0.837, 1.783, 1.078], aim: [0.619, 1.52, 0.815], vfov: 33.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Rig, time: 2.8, eye: [-0.451, 0.84, 0.448], aim: [-0.464, 1.068, 0.27], vfov: 56.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Rig, time: 2.8, eye: [0.7185, -1.371, 0.413], aim: [0.7185, -1.353, 0.362], vfov: 69.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Chassis, time: 870.0 / 30.0, eye: [-1.348, -2.704, 0.431], aim: [-0.797, -1.819, -0.004], vfov: 45.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Chassis, time: 886.0 / 30.0, eye: [-1.62, 1.525, 0.355], aim: [-0.872, 1.22, 0.098], vfov: 48.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Chassis, time: 890.0 / 30.0, eye: [-1.62, 1.525, 0.355], aim: [-0.872, 1.22, 0.098], vfov: 48.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Chassis, time: 894.0 / 30.0, eye: [-1.62, 1.525, 0.355], aim: [-0.872, 1.22, 0.098], vfov: 48.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [3.6178751, 10.0724945, 0.4895698], aim: [3.1327200, 9.3186646, -0.3690388], vfov: 56.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [3.5581007, 0.2362061, 0.4351336], aim: [3.1932430, 0.9402771, -0.2782049], vfov: 60.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [-2.670469, 7.933936, 0.7481336], aim: [-2.915569, 8.073955, 0.5673097], vfov: 31.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [-0.010, 0.500, 0.535], aim: [0.061, 0.431, 0.731], vfov: 49.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [0.021, -0.116, 1.034], aim: [-0.226, -0.231, 1.111], vfov: 31.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [-0.672, -0.380, 0.227], aim: [-0.568, -0.410, 0.235], vfov: 59.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Rig, time: 2.8, eye: [0.926, 0.174, 0.566], aim: [0.694, 0.130, 0.518], vfov: 26.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Onboard, time: 2.8, eye: [0.0, -0.742, 0.835], aim: [0.0, -1.508, 0.8], vfov: 77.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Rig, time: 2.8, eye: [0.113, -0.244, 1.259], aim: [0.027, -0.554, 1.267], vfov: 29.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Rig, time: 2.8, eye: [-0.564, 0.968, 0.263], aim: [-0.548, 1.117, 0.286], vfov: 44.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Rig, time: 2.8, eye: [-0.998, 1.298, 0.443], aim: [-0.80357, 1.37710, 0.36624], vfov: 26.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Rig, time: 2.8, eye: [0.705750, -1.361, 0.420740], aim: [0.705750, -1.356, 0.353740], vfov: 47.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Rig, time: 2.8, eye: [0.731250, -1.361, 0.420740], aim: [0.731250, -1.356, 0.353740], vfov: 47.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Rig, time: 2.8, eye: [0.624500, -1.369, 0.205740], aim: [0.687500, -1.365, 0.262740], vfov: 48.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [2.548, 0.975, -0.013], aim: [2.274, 0.894, -0.034], vfov: 31.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [2.859, 10.012, 0.902], aim: [2.878, 9.02, -0.316], vfov: 48.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [3.72165656, 0.34594989, -0.37753892], aim: [3.65764213, 9.26350975, -0.47576708], vfov: 39.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 9.06667, eye: [1.682, 0.856, -0.038], aim: [1.462, 1.032, -0.204], vfov: 28.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 9.06667, eye: [1.617, 0.224, -0.077], aim: [1.461, 0.505, -0.191], vfov: 28.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [-4.1151695, 10.3697624, 1.1506478], aim: [-4.4605465, 10.5615263, 1.0193876], vfov: 28.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [-2.9560394, 7.9146957, 0.6972467], aim: [-2.9079881, 8.0850601, 0.5939029], vfov: 26.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 2.8, eye: [-4.326, 4.693, 0.980], aim: [-4.700, 4.817, 0.839], vfov: 40.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 2.8, eye: [-5.117, 5.209, 1.179], aim: [-4.775, 4.910, 0.804], vfov: 36.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 2.8, eye: [-4.41386, 4.74991, 1.18525], aim: [-4.73325, 4.85475, 0.93270], vfov: 28.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 0., eye: [4.3290, 1.3635, 2.4565], aim: [4.7426, 1.8267, 3.1100], vfov: 19.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [25.2163, 3.4468, 2.5563], aim: [25.8635, 3.0844, 2.6340], vfov: 24.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 4.3, eye: [-3.7076, 8.9025, 1.9601], aim: [-4.0014, 8.7380, 2.2362], vfov: 17.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [-10.657936, 6.7954974, -0.40451491], aim: [-11.135139, 6.4518819, -0.58310968], vfov: 49.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [2.36912, 6.68, 0.0616912], aim: [2.59368, 6.61421, -0.0573088], vfov: 29.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [2.40276, 6.12670, 0.00591], aim: [2.59977, 6.00043, -0.11309], vfov: 29.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [2.50315, 6.43055, 0.0695556], aim: [2.70016, 6.30428, -0.0494444], vfov: 29.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [2.409, 6.687, -0.063], aim: [2.594, 6.621, -0.145], vfov: 31.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [3.025, 3.338, 0.560], aim: [3.160, 3.420, 0.420], vfov: 25.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [3.236, 3.513, 0.461], aim: [3.151, 3.414, 0.430], vfov: 21.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [4.171, 3.662, 0.278], aim: [4.321, 3.748, 0.264], vfov: 32.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [4.16, 2.496, 0.32], aim: [4.311, 2.568, 0.201], vfov: 46.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [4.169, 2.439, 0.450], aim: [4.288, 2.572, 0.246], vfov: 37.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [4.255, 4.131, 0.275], aim: [4.412, 4.028, 0.25], vfov: 31.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [4.33643, 4.11542, 0.371894], aim: [4.47176, 4.07495, 0.290556], vfov: 26.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [4.04755, 4.60497, 0.0205432], aim: [4.10027, 4.45508, -0.0158144], vfov: 26.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [4.0585, 4.611, 0.027], aim: [4.128, 4.464, -0.01], vfov: 28.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [3.584, 3.688, 0.145], aim: [3.641, 3.609, 0.043], vfov: 22.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [0.061, 0.064, 0.841], aim: [0.061, 0.394, 0.755], vfov: 37.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [-0.354, 0.138, 0.960], aim: [-0.494, 0.277, 0.867], vfov: 34.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [-0.331, 0.154, 0.951], aim: [-0.196, 0.268, 0.871], vfov: 34.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [-0.429, 0.444, 0.942], aim: [-0.501, 0.310, 0.860], vfov: 35.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [0.015, 0.356, 0.563], aim: [-0.226, 0.177, 0.532], vfov: 45.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [-0.268, 0.115, 1.110], aim: [-0.335, -0.140, 1.118], vfov: 22.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [-0.480, 0.669, 0.495], aim: [-0.612, 0.639, 0.545], vfov: 30.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [-0.557, 0.693, 0.452], aim: [-0.635, 0.704, 0.545], vfov: 57.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [-0.139, 0.396, 0.550], aim: [-0.035, 0.488, 0.620], vfov: 36.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [-0.775, -0.459, 0.917], aim: [-0.658, -0.600, 0.894], vfov: 44.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [-0.644, -0.015, 0.654], aim: [-0.491, -0.120, 0.569], vfov: 46.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [-0.048, 0.030, 0.656], aim: [-0.199, -0.120, 0.570], vfov: 42.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Onboard, time: 2.8, eye: [0.53, 0.334, 0.807], aim: [0.757, 0.407, 0.699], vfov: 38.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Onboard, time: 2.8, eye: [0.494, 0.403, 0.321], aim: [0.744, 0.402, 0.269], vfov: 46.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Onboard, time: 2.8, eye: [0.474, -0.307, 0.542], aim: [0.727, -0.468, 0.578], vfov: 34.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [0.088, 0.087, 0.444], aim: [0.425, 0.451, 0.484], vfov: 65.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [0.332, 0.343, 0.390], aim: [0.538, 0.324, 0.345], vfov: 35.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [0.344, 0.793, 0.342], aim: [0.541, 0.470, 0.414], vfov: 63.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [0.461, 0.473, 0.458], aim: [0.607, 0.603, 0.523], vfov: 35.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Onboard, time: 0.557, eye: [0.876, 1.673, 0.622], aim: [0.725, 1.538, 0.768], vfov: 24.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Onboard, time: 0.557, eye: [-0.583138, 0.617551, 1.156418], aim: [-0.547459, 0.754545, 1.014107], vfov: 17.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Chassis, time: 890.0 / 30.0, eye: [-0.820, 1.866, 0.229], aim: [-0.740, 1.515, 0.269], vfov: 32.0, instantaneous: true, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Chassis, time: 886.0 / 30.0, eye: [-1.120, 1.311, 0.093], aim: [-0.823, 1.220, 0.055], vfov: 24.0, instantaneous: true, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Chassis, time: 890.0 / 30.0, eye: [-1.120, 1.311, 0.093], aim: [-0.823, 1.220, 0.055], vfov: 24.0, instantaneous: true, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Chassis, time: 894.0 / 30.0, eye: [-1.120, 1.311, 0.093], aim: [-0.823, 1.220, 0.055], vfov: 24.0, instantaneous: true, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Chassis, time: 870.0 / 30.0, eye: [-0.809, -2.397, 0.007], aim: [-0.740, -1.957, -0.062], vfov: 40.0, instantaneous: true, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Chassis, time: 1049.0 / 30.0, eye: [-0.809, 2.397, 0.007], aim: [-0.740, 1.957, -0.062], vfov: 40.0, instantaneous: true, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Chassis, time: 890.0 / 30.0, eye: [-1.303, 1.347, -0.061], aim: [-0.980, 1.220, -0.089], vfov: 33.0, instantaneous: true, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Chassis, time: 890.0 / 30.0, eye: [-0.322, 1.242, 0.011], aim: [-0.409, 1.239, -0.110], vfov: 54.0, instantaneous: true, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Chassis, time: 870.0 / 30.0, eye: [-0.994, -2.559, 0.205], aim: [-0.740, -2.16, -0.109], vfov: 38.0, instantaneous: true, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Chassis, time: 870.0 / 30.0, eye: [-2.331, -2.263, 0.619], aim: [-0.772, -2.307, -0.058], vfov: 38.0, instantaneous: true, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Chassis, time: 878.0 / 30.0, eye: [-2.331, -2.263, 0.619], aim: [-0.772, -2.307, -0.058], vfov: 38.0, instantaneous: true, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Chassis, time: 870.0 / 30.0, eye: [-15.8, 0.0, 10.6], aim: [0.0, 0.0, 0.0], vfov: 57.0, instantaneous: true, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Chassis, time: 960.0 / 30.0, eye: [-15.8, 0.0, 10.6], aim: [0.0, 0.0, 0.0], vfov: 57.0, instantaneous: true, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Chassis, time: 1049.0 / 30.0, eye: [-15.8, 0.0, 10.6], aim: [0.0, 0.0, 0.0], vfov: 57.0, instantaneous: true, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [-0.594, 0.624, 0.899], aim: [-0.6613, 0.7544, 0.8293], vfov: 31.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [-0.223, 0.675, 0.455], aim: [-0.223, 0.617, 0.566], vfov: 57.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [3.43, -0.08, 0.54], aim: [3.115, 0.93, -0.17], vfov: 48., instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [-0.480, 0.669, 0.495], aim: [-0.612, 0.639, 0.545], vfov: 30.0, instantaneous: false, bracket_of: 138, material_gain: 128. },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [-0.557, 0.693, 0.452], aim: [-0.635, 0.704, 0.545], vfov: 57.0, instantaneous: false, bracket_of: 139, material_gain: 64. },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [-0.223, 0.675, 0.455], aim: [-0.223, 0.617, 0.566], vfov: 57.0, instantaneous: false, bracket_of: 168, material_gain: 96. },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [0.135, 0.234, 0.445], aim: [0.062, 0.459, 0.614], vfov: 38.0, instantaneous: false, bracket_of: 70, material_gain: 32. },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [-0.010, 0.500, 0.535], aim: [0.061, 0.431, 0.731], vfov: 49.0, instantaneous: false, bracket_of: 93, material_gain: 64. },
+    SurveyPlate { view: FilmView::Forest, time: 0., eye: [4.3290, 1.3635, 2.4565], aim: [4.7426, 1.8267, 3.1100], vfov: 19.0, instantaneous: false, bracket_of: 114, material_gain: 16. },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [2.61, 1.16, 0.107], aim: [2.274, 0.894, -0.034], vfov: 29., instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [3.766, 0.616, -0.176], aim: [3.72, 0.96, -0.378], vfov: 58., instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 9.06667, eye: [1.530, 0.883, -0.128], aim: [1.562, 1.051, -0.217], vfov: 25., instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [-2.8064532, 8.0443726, 0.63436347], aim: [-2.9072528, 8.0817699, 0.58001995], vfov: 19., instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [-2.9282651, 7.9709692, 0.52984852], aim: [-2.9062591, 8.0822086, 0.57910854], vfov: 20., instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 2.8, eye: [1.8273641, 13.258838, 1.2312868], aim: [2.6467378, 14.454772, 1.0419719], vfov: 31.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 2.8, eye: [2.8214631, 13.717211, 1.1339495], aim: [2.7107378, 14.454772, 1.0419719], vfov: 46.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 0., eye: [4.817, 2.481, 0.711], aim: [5.708, 2.452, 0.219], vfov: 39.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [25.98, 4.39, 1.38], aim: [27.155, 4.122, 0.942], vfov: 34.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [23.5, 7.44, 8.2], aim: [26.88, 8.947, 9.75], vfov: 45.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 4.3, eye: [-3.70, 13.67, 3.15], aim: [-5.984, 13.663, 3.48], vfov: 28.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [-10.40, 10.06, -0.165], aim: [-11.52, 10.85, -0.61], vfov: 40.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 4.3, eye: [-33.12, 9.94, 0.433], aim: [-33.72, 8.85, -0.046], vfov: 39.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [4.642, 7.778, 1.410], aim: [4.840, 6.910, 1.290], vfov: 31.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 4.3, eye: [-33.988, 7.972, 1.130], aim: [-33.790, 8.840, 1.015], vfov: 33.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [2.57, 9.18, 1.64], aim: [3.25, 8.57, 2.04], vfov: 18.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [-10.842527, 6.9734726, -0.56839997], aim: [-11.155882, 6.4714036, -0.5836525], vfov: 49.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [2.48, 6.590, 0.024], aim: [2.597, 6.618, -0.074], vfov: 24.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [3.078, 3.407, 0.474], aim: [3.143, 3.437, 0.420], vfov: 25.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [4.295, 2.259, 0.360], aim: [4.312, 2.566, 0.230], vfov: 37.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [4.141, 3.696, 0.324], aim: [4.330, 3.741, 0.254], vfov: 23.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [4.133, 4.482, 0.134], aim: [4.246, 4.398, 0.014], vfov: 25.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [4.240, 3.790, 0.415], aim: [4.410, 3.864, 0.328], vfov: 26.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [3.607, 3.582, 0.062], aim: [3.622, 3.616, 0.047], vfov: 24.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [3.621, 3.674, 0.083], aim: [3.654, 3.607, 0.036], vfov: 36.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [-0.035, 0.217, 0.714], aim: [0.044, 0.380, 0.709], vfov: 40.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [0.122, 0.215, 0.831], aim: [0.066, 0.398, 0.797], vfov: 35.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Macro, time: 251.0 / 30.0, eye: [-0.222, 0.208, 1.112], aim: [-0.156, 0.233, 0.916], vfov: 41.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [-0.178, 0.460, 1.024], aim: [-0.180, 0.282, 0.890], vfov: 42.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [-0.701, 0.349, 0.295], aim: [-0.492, 0.465, 0.306], vfov: 63.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [-0.678, 0.095, 0.394], aim: [-0.463, 0.183, 0.506], vfov: 52.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [-0.575, 0.414, 0.536], aim: [-0.595, 0.534, 0.543], vfov: 32.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [-0.667, -0.160, 0.569], aim: [-0.552, -0.224, 0.462], vfov: 55.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [-0.021, -0.160, 0.569], aim: [-0.136, -0.224, 0.462], vfov: 55.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Rig, time: 2.8, eye: [0.967, -0.648, 0.302], aim: [0.680, -0.620, 0.223], vfov: 31.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Rig, time: 2.8, eye: [0.966, 0.677, 0.312], aim: [0.685, 0.755, 0.222], vfov: 30.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [0.418, 0.828, 1.003], aim: [0.463, 0.762, 0.839], vfov: 29.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [0.25, 0.810, 1.06], aim: [0.336, 0.758, 0.843], vfov: 28.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [-0.356, 0.424, 0.322], aim: [-0.387, 0.531, 0.21], vfov: 34.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [-0.09, 0.551, 0.407], aim: [-0.222, 0.704, 0.416], vfov: 50.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [-0.117, 0.660, 0.369], aim: [-0.202, 0.697, 0.361], vfov: 43.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [-0.268, 0.665, 0.317], aim: [-0.366, 0.75, 0.368], vfov: 48.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [-0.403, 0.661, 0.303], aim: [-0.492, 0.75, 0.368], vfov: 49.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Rig, time: 2.8, eye: [0.469, -0.065, 0.824], aim: [0.027, 0.048, 0.507], vfov: 46.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Rig, time: 2.8, eye: [0.216, 0.020, 0.542], aim: [0.022, 0.086, 0.397], vfov: 31.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Rig, time: 2.8, eye: [0.219, -0.313, 0.561], aim: [0.040, -0.144, 0.382], vfov: 56.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Rig, time: 2.8, eye: [0.401, -0.319, 0.600], aim: [0.040, -0.508, 0.299], vfov: 58.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Rig, time: 2.8, eye: [0.270, -1.376, 0.769], aim: [0.331, -1.214, 0.354], vfov: 64.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Rig, time: 2.8, eye: [0.629, 0.255, 0.698], aim: [0.121, 0.281, 0.312], vfov: 57.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Rig, time: 2.8, eye: [0.465, 0.902, 0.421], aim: [0.035, 0.762, 0.293], vfov: 30.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Rig, time: 2.8, eye: [-0.251, 0.641, 0.255], aim: [-0.289, 0.792, 0.327], vfov: 38.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Onboard, time: 0.557, eye: [0.245, 1.584, 0.765], aim: [0.245, 1.65495, 0.82411], vfov: 28.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Onboard, time: 0.557, eye: [-0.645851, 0.724861, 1.043752], aim: [-0.600454, 0.741456, 1.021463], vfov: 23.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Onboard, time: 0.557, eye: [-0.595036, 0.811535, 0.978029], aim: [-0.574438, 0.746918, 1.016738], vfov: 19.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Rig, time: 2.8, eye: [0.157, -1.202, 0.051], aim: [0.392, -1.22, 0.224], vfov: 61.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Chassis, time: 987.0 / 30.0, eye: [0.387, -1.708, 0.434], aim: [0.478, -1.363, 0.376], vfov: 46.0, instantaneous: true, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Chassis, time: 991.0 / 30.0, eye: [0.387, -1.708, 0.434], aim: [0.478, -1.363, 0.376], vfov: 46.0, instantaneous: true, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Rig, time: 2.8, eye: [0.450, -1.355, 0.301], aim: [0.642, -1.295, 0.305], vfov: 45.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Rig, time: 2.8, eye: [0.715500, -1.077078, 0.417422], aim: [0.718500, -1.100636, 0.398848], vfov: 69.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Rig, time: 2.8, eye: [0.541, -1.449, 0.400], aim: [0.659, -1.352, 0.337], vfov: 45.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Chassis, time: 890.0 / 30.0, eye: [-0.447, 0.999, -0.041], aim: [-0.450, 1.221, -0.122], vfov: 40.0, instantaneous: true, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Chassis, time: 890.0 / 30.0, eye: [-0.190, 1.950, 0.130], aim: [-0.270, 1.290, -0.083], vfov: 39.0, instantaneous: true, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Chassis, time: 870.0 / 30.0, eye: [-1.624, -2.820, 0.387], aim: [-1.137, -2.299, -0.144], vfov: 42.0, instantaneous: true, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 0., eye: [3.34, 2.22, 2.27], aim: [5.71, 2.45, 3.13], vfov: 35.0, instantaneous: false, bracket_of: 54, material_gain: 16. },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [-0.324, 0.127, 0.258], aim: [-0.344, 0.001, 0.247], vfov: 39.0, instantaneous: false, bracket_of: 79, material_gain: 24. },
+    SurveyPlate { view: FilmView::Rig, time: 2.8, eye: [-0.451, 0.84, 0.448], aim: [-0.464, 1.068, 0.27], vfov: 56.0, instantaneous: false, bracket_of: 84, material_gain: 16. },
+    SurveyPlate { view: FilmView::Rig, time: 2.8, eye: [-0.564, 0.968, 0.263], aim: [-0.548, 1.117, 0.286], vfov: 44.0, instantaneous: false, bracket_of: 99, material_gain: 16. },
+    SurveyPlate { view: FilmView::Onboard, time: 2.8, eye: [0.494, 0.403, 0.321], aim: [0.744, 0.402, 0.269], vfov: 46.0, instantaneous: false, bracket_of: 145, material_gain: 48. },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [0.461, 0.473, 0.458], aim: [0.607, 0.603, 0.523], vfov: 35.0, instantaneous: false, bracket_of: 150, material_gain: 48. },
+    SurveyPlate { view: FilmView::Onboard, time: 0.557, eye: [0.245, 1.584, 0.765], aim: [0.245, 1.65495, 0.82411], vfov: 28.0, instantaneous: false, bracket_of: 227, material_gain: 16. },
+    SurveyPlate { view: FilmView::Rig, time: 2.8, eye: [0.715500, -1.077078, 0.417422], aim: [0.718500, -1.100636, 0.398848], vfov: 69.0, instantaneous: false, bracket_of: 234, material_gain: 16. },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [22.27, 7.06, 11.70], aim: [25.72, 8.64, 12.38], vfov: 44.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 4.3, eye: [-3.97, 13.95, 3.34], aim: [-6.02, 13.49, 3.99], vfov: 29.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 4.3, eye: [-5.68, 13.65, 4.56], aim: [-6.08, 13.42, 4.32], vfov: 38.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [3.711, 0.555, -0.140], aim: [3.72, 1.03, -0.291], vfov: 60.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [3.705, 9.735, -0.141], aim: [3.654, 9.245, -0.381], vfov: 58.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [2.504, 6.591, 0.012], aim: [2.597, 6.578, -0.060], vfov: 37.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [-0.334, 0.352, 0.451], aim: [-0.435, 0.508, 0.26], vfov: 53.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Rig, time: 2.8, eye: [0.506, 0.257, 0.688], aim: [0.023, 0.071, 0.514], vfov: 50.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Rig, time: 2.8, eye: [0.206, 0.341, 0.698], aim: [0.026, 0.205, 0.617], vfov: 39.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Onboard, time: 0.557, eye: [0.446, 1.539, 0.761], aim: [0.608, 1.544, 0.819], vfov: 49.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 0., eye: [4.817, 2.481, 0.711], aim: [5.708, 2.452, 0.219], vfov: 39.0, instantaneous: false, bracket_of: 183, material_gain: 24. },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [-0.701, 0.349, 0.295], aim: [-0.492, 0.465, 0.306], vfov: 63.0, instantaneous: false, bracket_of: 205, material_gain: 16. },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [-0.356, 0.424, 0.322], aim: [-0.387, 0.531, 0.21], vfov: 34.0, instantaneous: false, bracket_of: 214, material_gain: 32. },
+    SurveyPlate { view: FilmView::Onboard, time: 0.557, eye: [-0.645851, 0.724861, 1.043752], aim: [-0.600454, 0.741456, 1.021463], vfov: 23.0, instantaneous: false, bracket_of: 228, material_gain: 16. },
+    SurveyPlate { view: FilmView::Onboard, time: 0.557, eye: [-0.595036, 0.811535, 0.978029], aim: [-0.574438, 0.746918, 1.016738], vfov: 19.0, instantaneous: false, bracket_of: 229, material_gain: 32. },
+    SurveyPlate { view: FilmView::Chassis, time: 890.0 / 30.0, eye: [-0.447, 0.999, -0.041], aim: [-0.450, 1.221, -0.122], vfov: 40.0, instantaneous: true, bracket_of: 236, material_gain: 32. },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [-0.334, 0.352, 0.451], aim: [-0.435, 0.508, 0.26], vfov: 53.0, instantaneous: false, bracket_of: 253, material_gain: 16. },
+    SurveyPlate { view: FilmView::Onboard, time: 0.557, eye: [0.446, 1.539, 0.761], aim: [0.608, 1.544, 0.819], vfov: 49.0, instantaneous: false, bracket_of: 256, material_gain: 32. },
+    SurveyPlate { view: FilmView::Forest, time: 2.8, eye: [4.823246, 3.296639, 2.680617], aim: [6.594487, 2.757820, 1.873757], vfov: 35.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 2.8, eye: [6.367307, 2.752427, 1.706976], aim: [6.606176, 2.718012, 1.670051], vfov: 25.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 2.8, eye: [6.676673, 2.809175, 1.720326], aim: [6.605877, 2.718017, 1.681343], vfov: 21.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [3.393511, 3.803579, 0.327374], aim: [3.456623, 3.770970, 0.364167], vfov: 29.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [3.185988, 3.599734, 0.405218], aim: [3.238038, 3.539915, 0.377288], vfov: 29.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [2.609689, 6.817931, -0.068798], aim: [2.637949, 6.694115, -0.137378], vfov: 23.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [2.631620, 7.192481, -0.204125], aim: [2.603360, 7.068665, -0.214285], vfov: 23.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [3.602, 3.599, 0.060], aim: [3.625, 3.615, 0.045], vfov: 22.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [3.669170, 3.649604, 0.052520], aim: [3.650, 3.610, 0.038], vfov: 22.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [4.357558, 3.937962, 0.322974], aim: [4.433593, 3.896142, 0.284915], vfov: 23.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 0., eye: [4.10, 2.09, 1.53], aim: [5.61, 2.455, 0.118], vfov: 39.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [25.757401, 3.226404, 2.624034], aim: [26.014990, 3.121485, 2.656279], vfov: 26.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 4.3, eye: [-34.005894, 8.438724, 0.987543], aim: [-34.016960, 8.727374, 0.899439], vfov: 28.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [-10.681, 7.033, -0.333], aim: [-11.061, 6.709, -0.736], vfov: 34.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 9.06667, eye: [1.509425, 1.128791, -0.172720], aim: [1.536, 1.047, -0.232060], vfov: 26.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [0.486, 0.195, 0.845], aim: [0.406, 0.495, 0.767], vfov: 30.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [-0.174, -0.044, 0.893], aim: [-0.2906, -0.1918, 1.0594], vfov: 18.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [-0.456, 0.041, 0.693], aim: [-0.373, -0.028, 0.658], vfov: 37.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [-0.357, 0.462, 0.244], aim: [-0.384, 0.527, 0.214], vfov: 30.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Chassis, time: 1029.0 / 30.0, eye: [1.086, -1.01, 0.138], aim: [0.835, -1.228, 0.075], vfov: 29.0, instantaneous: true, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 0., eye: [4.10, 2.09, 1.53], aim: [5.61, 2.455, 0.118], vfov: 39.0, instantaneous: false, bracket_of: 275, material_gain: 16. },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [-0.174, -0.044, 0.893], aim: [-0.2906, -0.1918, 1.0594], vfov: 18.0, instantaneous: false, bracket_of: 281, material_gain: 8. },
+    SurveyPlate { view: FilmView::Macro, time: 2.8, eye: [-0.357, 0.462, 0.244], aim: [-0.384, 0.527, 0.214], vfov: 30.0, instantaneous: false, bracket_of: 283, material_gain: 24. },
+    SurveyPlate { view: FilmView::Chassis, time: 1029.0 / 30.0, eye: [1.086, -1.01, 0.138], aim: [0.835, -1.228, 0.075], vfov: 29.0, instantaneous: true, bracket_of: 284, material_gain: 8. },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [1.924, 6.711, 0.275], aim: [2.728, 6.545, -0.025], vfov: 29.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [2.481, 6.630, -0.056], aim: [2.652, 6.572, -0.088], vfov: 25.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [2.558, 6.526, -0.103], aim: [2.657, 6.570, -0.118], vfov: 20.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [2.465, 6.655, -0.085], aim: [2.665, 6.598, -0.130], vfov: 20.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [2.601, 6.627, -0.133], aim: [2.654, 6.569, -0.130], vfov: 18.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [3.484607, 4.158819, 0.517985], aim: [3.506001, 4.144238, 0.455105], vfov: 34.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [3.546661, 4.090675, 0.465164], aim: [3.506001, 4.144238, 0.455105], vfov: 34.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 4.3, eye: [-34.31, 8.16, 1.113], aim: [-33.977, 8.75, 0.939], vfov: 34.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+    SurveyPlate { view: FilmView::Forest, time: 3.3, eye: [4.3221350, 3.8416562, 0.3271062], aim: [4.4251676, 3.8597248, 0.3539854], vfov: 19.0, instantaneous: false, bracket_of: 0, material_gain: 1.0 },
+];
+
+/// Build an exact `FilmBeatPlan` for survey plate `1..=297` (`reference/src/film_survey.hpp`).
+pub fn plan_survey_frame(plate_idx: u32, width: u32, height: u32, clay: bool) -> FilmBeatPlan {
+    let idx = plate_idx.clamp(1, SURVEY_PLATES.len() as u32);
+    let a = SURVEY_PLATES[(idx - 1) as usize];
+    let eye = Vec3::from_array(a.eye);
+    let aim = Vec3::from_array(a.aim);
+    let cam = FilmCamera {
+        pos: eye,
+        target: aim,
+        up: VERTICAL_F,
+        vfov: a.vfov,
+        focus: (aim - eye).length(),
+        aperture: 0.0,
+        roll: 0.0,
+    };
+    let studio = if matches!(a.view, FilmView::Forest | FilmView::Onboard) {
+        0.0
+    } else {
+        1.0
+    };
+    let overcast = 1.0 - studio;
+    let mut exposure = 1.0_f32;
+    if !clay && (idx == 35 || idx == 44) {
+        exposure *= 2.15;
+    }
+    let mut grain_frame = idx;
+    if a.bracket_of != 0 {
+        grain_frame = a.bracket_of as u32;
+        if !clay {
+            exposure *= a.material_gain;
+        }
+    }
+    if a.view == FilmView::Chassis {
+        grain_frame = (a.time * 30.0 + 0.5) as u32 + 1;
+    }
+    let rig_time = if a.view == FilmView::Chassis {
+        (a.time - 29.0).max(-1.0)
+    } else {
+        -1.0
+    };
+    let replay_pass = if studio > 0.5 {
+        ReplayPass::Orbit
+    } else {
+        ReplayPass::Regular
+    };
+    let aov_mode = if clay {
+        FilmAovMode::SelectiveClayBeat4
+    } else if a.view == FilmView::Chassis {
+        FilmAovMode::SelectiveClayBeat5
+    } else {
+        FilmAovMode::None
+    };
+    let flags = if clay { 1u32 } else { 0u32 };
+    let mode = if a.view == FilmView::Chassis { 3u32 } else { 0u32 };
+    let w_f = width.max(1) as f32;
+    let h_f = height.max(1) as f32;
+    let uniforms = FilmCompositorUniforms {
+        res_time_exp: Vec4::new(w_f, h_f, a.time, exposure),
+        film_meta: UVec4::new(mode, grain_frame, flags, 0),
+        grade: Vec4::new(overcast, 1.0, 0.0, 1.0),
+        ..FilmCompositorUniforms::default()
+    };
+
+    FilmBeatPlan {
+        frame: grain_frame,
+        beat: 0,
+        time: a.time,
+        car_time: a.time,
+        rig_time,
+        view: a.view,
+        camera: cam,
+        replay_pass,
+        aov_mode,
+        studio,
+        overcast,
+        exposure,
+        fade: 1.0,
+        wipe: 0.0,
+        glass_cyan: 0.0,
+        ground_water: 0.0,
+        title_dim: 0.0,
+        instantaneous: a.view == FilmView::Chassis && a.instantaneous,
+        plane: [
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(1.0, 0.0, 1.0),
+            Vec3::new(1.0, 1.0, 1.0),
+            Vec3::new(0.0, 1.0, 1.0),
+        ],
+        mount_uv: Vec2::splat(0.5),
         uniforms,
     }
 }
@@ -1537,6 +1987,9 @@ pub fn keel_strokes(c: char) -> &'static str {
         'r' => "1017/142747",
         'd' => "6A60/6557170501105062",
         'i' => "3730/3A39",
+        'u' => "0702105062/6760",
+        's' => "665717060514546361501001",
+        't' => "29213050/0757",
         '+' => "0565/3832",
         '-' => "0565",
         '/' => "006A",
@@ -1678,7 +2131,7 @@ impl<'a> FilmCanvas<'a> {
             fade,
         );
         self.line(
-            "rendered in C++",
+            "rendered in Rust",
             0.568,
             0.021,
             1.016,
@@ -1690,7 +2143,94 @@ impl<'a> FilmCanvas<'a> {
     }
 }
 
-/// Rasterize the Beat 7 Keel title lines into an RGBA8 overlay texture for interactive UI/GPU use.
+/// Rasterize exact HDR Beat 7 Keel title lines into an `Rgba16Float` Bevy `Image`
+/// (`"WETLINE"` at HDR `(2.42, 2.47, 2.43)`, `"rendered in Rust"` at `(1.50, 1.64, 1.64)`)
+/// so the letters bloom naturally through Stage 2-3 `Diffusion` halation (`film_print.hpp::title`).
+pub fn render_title_overlay_rgba16f(w: usize, h: usize, t: f32) -> Image {
+    let mut rgb = vec![Vec3::ZERO; w * h];
+    let mut cov_pix = vec![Vec3::ZERO; w * h];
+    let fade = ease(42.87, 43.32, t);
+    let sub_fade = ease(43.07, 43.43, t);
+    let open = ease(42.8, 45.0, t);
+    {
+        let mut c_rgb = FilmCanvas { pix: &mut rgb, w, h };
+        c_rgb.line(
+            "WETLINE",
+            0.466,
+            0.081,
+            1.367 + 0.15 * open,
+            1.19,
+            0.00261,
+            Vec3::new(2.42, 2.47, 2.43),
+            fade,
+        );
+        c_rgb.line(
+            "rendered in Rust",
+            0.568,
+            0.021,
+            1.016,
+            0.985,
+            0.00162,
+            Vec3::new(1.5, 1.64, 1.64),
+            sub_fade,
+        );
+    }
+    {
+        let mut c_cov = FilmCanvas { pix: &mut cov_pix, w, h };
+        c_cov.line(
+            "WETLINE",
+            0.466,
+            0.081,
+            1.367 + 0.15 * open,
+            1.19,
+            0.00261,
+            Vec3::ONE,
+            fade,
+        );
+        c_cov.line(
+            "rendered in Rust",
+            0.568,
+            0.021,
+            1.016,
+            0.985,
+            0.00162,
+            Vec3::ONE,
+            sub_fade,
+        );
+    }
+
+    let mut data = Vec::with_capacity(w * h * 8);
+    for i in 0..(w * h) {
+        let a = cov_pix[i].x.clamp(0.0, 1.0);
+        // Unpremultiply so `mix(bg, title.rgb, title.a)` produces exact HDR stroke radiance
+        let ink = if a > 1.0e-4 { rgb[i] / a } else { Vec3::ZERO };
+        data.extend_from_slice(&f16::from_f32(ink.x).to_le_bytes());
+        data.extend_from_slice(&f16::from_f32(ink.y).to_le_bytes());
+        data.extend_from_slice(&f16::from_f32(ink.z).to_le_bytes());
+        data.extend_from_slice(&f16::from_f32(a).to_le_bytes());
+    }
+
+    let mut img = Image::new(
+        Extent3d {
+            width: w as u32,
+            height: h as u32,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        data,
+        TextureFormat::Rgba16Float,
+        RenderAssetUsages::default(),
+    );
+    img.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+        mag_filter: ImageFilterMode::Linear,
+        min_filter: ImageFilterMode::Linear,
+        mipmap_filter: ImageFilterMode::Nearest,
+        ..default()
+    });
+    img
+}
+
+/// Rasterize the Beat 7 Keel title lines into an RGBA8 overlay buffer (kept for parity unit tests).
 pub fn render_title_overlay_rgba8(w: usize, h: usize, t: f32) -> Vec<u8> {
     let mut rgb = vec![Vec3::ZERO; w * h];
     let mut canvas = FilmCanvas { pix: &mut rgb, w, h };
@@ -1707,7 +2247,7 @@ pub fn render_title_overlay_rgba8(w: usize, h: usize, t: f32) -> Vec<u8> {
         fade,
     );
     canvas.line(
-        "rendered in C++",
+        "rendered in Rust",
         0.568,
         0.021,
         1.016,
@@ -1770,428 +2310,6 @@ pub fn hash_bits(mut v: u32) -> u32 {
     v ^ (v >> 16)
 }
 
-#[inline]
-fn srgb_u8_to_linear(b: u8) -> f32 {
-    let s = b as f32 / 255.0;
-    if s <= 0.04045 {
-        s / 12.92
-    } else {
-        ((s + 0.055) / 1.055).powf(2.4)
-    }
-}
-
-#[inline]
-fn sample_plate_bilinear(p: &[Vec3], w: usize, h: usize, x: f32, y: f32) -> Vec3 {
-    let x = x.clamp(0.0, (w - 1) as f32 - 0.001);
-    let y = y.clamp(0.0, (h - 1) as f32 - 0.001);
-    let ix = x as usize;
-    let iy = y as usize;
-    let fx = x - ix as f32;
-    let fy = y - iy as f32;
-    let k = ix + w * iy;
-    p[k].lerp(p[k + 1], fx)
-        .lerp(p[k + w].lerp(p[k + w + 1], fx), fy)
-}
-
-/// Exact 2-radius Diffusion halation glow (`film_print.hpp::Diffusion`).
-fn compute_diffusion_wide(linear: &[Vec3], width: usize, height: usize) -> (Vec<Vec3>, usize, usize, usize) {
-    const WEIGHTS: [f32; 9] = [0.015, 0.048, 0.112, 0.2, 0.25, 0.2, 0.112, 0.048, 0.015];
-    let step = (height / 270).max(2);
-    let w = width.div_ceil(step);
-    let h = height.div_ceil(step);
-    let mut glow = vec![Vec3::ZERO; w * h];
-    for y in 0..h {
-        let y0 = y * step;
-        let y1 = (y0 + step).min(height);
-        for x in 0..w {
-            let x0 = x * step;
-            let x1 = (x0 + step).min(width);
-            let mut sum = Vec3::ZERO;
-            for j in y0..y1 {
-                let row = j * width;
-                for i in x0..x1 {
-                    let c = linear[row + i];
-                    let v = luminance(c);
-                    if v > 0.36 {
-                        sum += c * clamp01((v - 0.36) * 1.73);
-                    }
-                }
-            }
-            glow[y * w + x] = sum / ((x1 - x0) * (y1 - y0)) as f32;
-        }
-    }
-
-    let mut tmp = vec![Vec3::ZERO; w * h];
-    let mut wide = vec![Vec3::ZERO; w * h];
-    for round in 0..2 {
-        let stride: isize = if round == 1 { 4 } else { 1 };
-        for y in 0..h {
-            let row = y * w;
-            for x in 0..w {
-                let mut g = Vec3::ZERO;
-                for i in -4isize..=4 {
-                    let sx = (x as isize + i * stride).clamp(0, w as isize - 1) as usize;
-                    g += glow[row + sx] * WEIGHTS[(i + 4) as usize];
-                }
-                tmp[row + x] = g;
-            }
-        }
-        for y in 0..h {
-            let row = y * w;
-            for x in 0..w {
-                let mut g = Vec3::ZERO;
-                for i in -4isize..=4 {
-                    let sy = (y as isize + i * stride).clamp(0, h as isize - 1) as usize;
-                    g += tmp[sy * w + x] * WEIGHTS[(i + 4) as usize];
-                }
-                if round == 0 {
-                    glow[row + x] = g;
-                } else {
-                    wide[row + x] = g * Vec3::new(0.024, 0.02, 0.019) + glow[row + x] * 0.033;
-                }
-            }
-        }
-    }
-    (wide, w, h, step)
-}
-
-/// Recover vibrant unfogged foliage albedo & crisp dark charcoal dash from `F390Beauty`
-/// for Beat 2 breakdown card Band 1 (exact match with `film_compositor.wgsl::dehaze_albedo_band`).
-#[inline]
-fn dehaze_albedo_band(base_c: Vec3, q: Vec2) -> Vec3 {
-    let l = luminance(base_c);
-    let ext_y = 1.0 - ease(0.46, 0.62, q.y);
-    let is_foggy = ext_y * ease(0.06, 0.24, l);
-    let mist = Vec3::new(0.29, 0.35, 0.36);
-    let stripped = ((base_c - mist * (0.48 * is_foggy)) / (1.0 - 0.44 * is_foggy).max(0.38))
-        .max(Vec3::ZERO);
-    let sl = luminance(stripped);
-    let sat = (stripped - Vec3::splat(sl)).max(Vec3::splat(-sl));
-    let boosted = ((Vec3::splat(sl) + sat * mix_f32(1.05, 2.05, is_foggy))
-        * Vec3::ONE.lerp(Vec3::new(1.10, 1.32, 0.58), is_foggy))
-    .clamp(Vec3::ZERO, Vec3::splat(1.4));
-    let bl = luminance(boosted);
-    let soft_albedo = if bl > 0.46 && is_foggy > 0.25 {
-        let damp_cap = 0.46 + 0.22 * (bl - 0.46);
-        boosted * (damp_cap / bl.max(0.001))
-    } else {
-        boosted
-    };
-    let dash_shade = mix_f32(1.0, 0.52, ease(0.54, 0.68, q.y) * (1.0 - ease(0.28, 0.62, l)));
-    soft_albedo * dash_shade
-}
-
-#[inline]
-fn is_normal_sky_void(nrm_s: Vec3, q: Vec2) -> bool {
-    let l = luminance(nrm_s);
-    l < 0.032 && nrm_s.z >= nrm_s.x * 1.05 && q.y < 0.38 && q.x > 0.24
-}
-
-/// Lift pure studio-void clear pixels in the upper exterior sky strip of Beat 2 Band 2
-/// (`F390Normals`) to the matching mint-cyan sky normal from `f0442.jpg` (exact match with WGSL).
-#[inline]
-fn normalize_card_normal_sample(nrm_s: Vec3, q: Vec2) -> Vec3 {
-    if is_normal_sky_void(nrm_s, q) {
-        // Exact linear RGB for f0442.jpg mint-cyan sky normal (111, 205, 187)
-        Vec3::new(0.16, 0.61, 0.49)
-    } else {
-        nrm_s
-    }
-}
-
-/// Apply Beat 2–3 card/brackets, Beat 4/6a gold wipe edge, Beat 7 title & fade, halation,
-/// Emulsion tone curve, vignette, and deterministic grain to a captured RGBA8 frame,
-/// returning tightly packed top-down RGB24 bytes (`w * h * 3`).
-pub fn process_captured_frame_to_rgb24(
-    rgba8: &[u8],
-    w: usize,
-    h: usize,
-    plan: &FilmBeatPlan,
-    frozen_negative: Option<&[Vec3]>,
-    frozen_normals: Option<&[Vec3]>,
-    frozen_clay: Option<&[Vec3]>,
-    clay: bool,
-) -> Vec<u8> {
-    let mut linear = Vec::with_capacity(w * h);
-    for px in rgba8.chunks_exact(4) {
-        linear.push(Vec3::new(
-            srgb_u8_to_linear(px[0]),
-            srgb_u8_to_linear(px[1]),
-            srgb_u8_to_linear(px[2]),
-        ));
-    }
-
-    // Beat 2-3: 3D projected card + 5-band sweep + gold sight-lines & brackets
-    if plan.uniforms.film_meta.x == 1 && !clay {
-        let peel = plan.uniforms.card_params.x;
-        let scan = plan.uniforms.card_params.y;
-        let sight_alpha = plan.uniforms.card_params.z;
-        let reveal = plan.uniforms.card_params.w;
-        let plane = plan.plane;
-        let warp = ProjectiveWarp::from_quad(plane);
-        let size_x = plan.uniforms.card_size.x;
-        let size_y = plan.uniforms.card_size.y;
-        let dx = plan.uniforms.card_size.z;
-        let dy = plan.uniforms.card_size.w;
-
-        // Exact sweet-spot studio darkening: dark void (4,9,12) with legible sculpted seat/cage (f0442.jpg)
-        let bg_shade = mix_f32(0.32, 0.92, reveal);
-        for c in &mut linear {
-            *c *= bg_shade;
-        }
-
-        {
-            let mut canvas = FilmCanvas { pix: &mut linear, w, h };
-            if sight_alpha > 0.0 {
-                for corner in plane {
-                    let c2 = Vec2::new(corner.x, corner.y);
-                    canvas.stroke(plan.mount_uv, c2, 0.0037, GOLD_RGB, sight_alpha * 0.026);
-                    canvas.stroke(plan.mount_uv, c2, 0.00083, GOLD_RGB, sight_alpha * 0.47);
-                }
-            }
-        }
-
-        if let Some(neg) = frozen_negative
-            && neg.len() == w * h
-        {
-            let passes = plan.time < 16.0;
-            for y in 0..h {
-                let fy = (y as f32 + 0.5) / h as f32;
-                for x in 0..w {
-                    let fx = (x as f32 + 0.5) / w as f32;
-                    let q = warp.uv(Vec3::new(fx, fy, 1.0));
-                    let margin = (q.x.min(1.0 - q.x) * size_x).min(q.y.min(1.0 - q.y) * size_y);
-                    if margin < -0.5 {
-                        continue;
-                    }
-                    let px = q.x * w as f32 - 0.5;
-                    let py = q.y * h as f32 - 0.5;
-                    let sample_4tap = |buf: &[Vec3]| -> Vec3 {
-                        0.25 * (sample_plate_bilinear(buf, w, h, px - dx, py - dy)
-                            + sample_plate_bilinear(buf, w, h, px + dx, py - dy)
-                            + sample_plate_bilinear(buf, w, h, px - dx, py + dy)
-                            + sample_plate_bilinear(buf, w, h, px + dx, py + dy))
-                    };
-                    let base_c = sample_4tap(neg);
-                    let mut c = base_c;
-                    if passes {
-                        let offset_s = scan - q.x - 0.17 * (q.y - 0.5);
-                        let band = (offset_s * 4.0).floor() as i32;
-                        let l = luminance(base_c);
-                        c = match band {
-                            0 => base_c, // rightmost: final wet rain shot
-                            1 => {
-                                // Suppress isolated bright raindrop highlights via local dark-neighbor clamp
-                                // so exterior canopy Band 1 reads as clean matte green albedo (f0442.jpg).
-                                let mut s_c = base_c;
-                                if q.y < 0.56 {
-                                    let d1 = sample_plate_bilinear(neg, w, h, px - 3.0, py);
-                                    let d2 = sample_plate_bilinear(neg, w, h, px + 3.0, py);
-                                    let d3 = sample_plate_bilinear(neg, w, h, px, py - 3.0);
-                                    let d4 = sample_plate_bilinear(neg, w, h, px, py + 3.0);
-                                    let mut n_min = d1;
-                                    for nb in [d2, d3, d4] {
-                                        if luminance(nb) < luminance(n_min) {
-                                            n_min = nb;
-                                        }
-                                    }
-                                    if luminance(s_c) > luminance(n_min) * 1.18 + 0.03 {
-                                        s_c = s_c.lerp(n_min, 0.85);
-                                    }
-                                }
-                                dehaze_albedo_band(s_c, q)
-                            }
-                            2 => {
-                                if let Some(nrm) = frozen_normals
-                                    && nrm.len() == w * h
-                                {
-                                    let mut n_s = sample_4tap(nrm);
-                                    // Erase thin 1-2px vertical rain-streak ticks flanked on both sides by sky void
-                                    if !is_normal_sky_void(n_s, q) && q.y < 0.38 && q.x > 0.24 {
-                                        let nl = sample_plate_bilinear(nrm, w, h, px - 3.0, py);
-                                        let nr = sample_plate_bilinear(nrm, w, h, px + 3.0, py);
-                                        let nl2 = sample_plate_bilinear(nrm, w, h, px - 5.0, py);
-                                        let nr2 = sample_plate_bilinear(nrm, w, h, px + 5.0, py);
-                                        let left_sky = is_normal_sky_void(nl, q) || is_normal_sky_void(nl2, q);
-                                        let right_sky = is_normal_sky_void(nr, q) || is_normal_sky_void(nr2, q);
-                                        let l_ns = luminance(n_s);
-                                        let sat_ns = n_s.max_element() - n_s.min_element();
-                                        if left_sky && right_sky && (l_ns < 0.28 || sat_ns < 0.16) {
-                                            n_s = Vec3::new(0.16, 0.61, 0.49);
-                                        }
-                                    }
-                                    normalize_card_normal_sample(n_s, q)
-                                } else {
-                                    Vec3::new(
-                                        0.5 + 0.45 * (q.x - 0.5),
-                                        0.5 + 0.45 * (0.5 - q.y),
-                                        0.72 + 0.2 * l,
-                                    )
-                                }
-                            }
-                            3 => {
-                                if let Some(cl) = frozen_clay
-                                    && cl.len() == w * h
-                                {
-                                    sample_4tap(cl)
-                                } else {
-                                    Vec3::splat(l * 0.88 + 0.04)
-                                }
-                            }
-                            _ => base_c, // leftmost: dark glossy onboard beauty
-                        };
-                        let edge = (offset_s * 4.0).round().clamp(0.0, 4.0) * 0.25;
-                        let width_px = (offset_s - edge).abs() * size_x;
-                        c = c.lerp(GOLD_RGB, 0.66 * clamp01(0.5 + 0.00051 * h as f32 - width_px));
-                    }
-                    let dst = &mut linear[x + y * w];
-                    *dst = dst.lerp(c, clamp01(0.5 + margin));
-                }
-            }
-        }
-
-        if peel > 0.0 {
-            let mut canvas = FilmCanvas { pix: &mut linear, w, h };
-            for i in 0..4 {
-                let a = Vec2::new(plane[i].x, plane[i].y);
-                let b = Vec2::new(plane[(i + 1) % 4].x, plane[(i + 1) % 4].y);
-                canvas.stroke(a, b, 0.0034, GOLD_RGB, 0.044 * peel);
-                canvas.stroke(a, b, 0.00113, GOLD_RGB, 0.52 * peel);
-                for j in [1usize, 3] {
-                    let nb = Vec2::new(plane[(i + j) % 4].x, plane[(i + j) % 4].y);
-                    let d = nb - a;
-                    let span = Vec2::new(d.x * (16.0 / 9.0), d.y).length().max(1.0e-5);
-                    canvas.stroke(a, a + d * (0.0205 / span), 0.00304, GOLD_RGB, 0.97 * peel);
-                }
-            }
-        }
-    }
-
-    // Exact least-squares Film Clay curve matching f1089.jpg (bias -1.9, ~89.5% sim)
-    if plan.replay_pass == ReplayPass::Clay && (plan.uniforms.film_meta.x == 2 || plan.uniforms.film_meta.x == 4) {
-        for c in &mut linear {
-            *c = Vec3::new(
-                c.x.max(0.0).powf(1.20) * 0.55,
-                c.y.max(0.0).powf(1.20) * 0.55,
-                c.z.max(0.0).powf(1.20) * 0.55,
-            );
-        }
-    }
-
-    // Beat 4 & Beat 6a: diagonal gold wipe divider (`revealEdge`)
-    if (plan.uniforms.film_meta.x == 2 || plan.uniforms.film_meta.x == 4)
-        && !clay
-        && plan.wipe > 0.0
-        && plan.wipe < 1.0
-    {
-        let wipe = plan.wipe;
-        let x_front = 1.105 * wipe;
-        // Only apply a contrast-preserving clay tint when the base render is NOT already ReplayPass::Clay
-        if plan.replay_pass != ReplayPass::Clay {
-            for y in 0..h {
-                let fy = (y as f32 + 0.5) / h as f32;
-                let front = x_front - 0.105 * fy;
-                for x in 0..w {
-                    let fx = (x as f32 + 0.5) / w as f32;
-                    if fx > front {
-                        let c = &mut linear[x + y * w];
-                        let l = luminance(*c);
-                        *c = Vec3::new(0.84, 0.88, 0.91) * l;
-                    }
-                }
-            }
-        }
-        // Fade divider smoothly in/out at frame edges to suppress stray corner orange slivers (e.g. F1089)
-        let edge_vis = ease(0.015, 0.055, wipe) * ease(0.985, 0.945, wipe);
-        if edge_vis > 0.0 {
-            let mut canvas = FilmCanvas { pix: &mut linear, w, h };
-            canvas.stroke(
-                Vec2::new(x_front, 0.0),
-                Vec2::new(x_front - 0.105, 1.0),
-                0.0034,
-                GOLD_RGB,
-                0.026 * edge_vis,
-            );
-            canvas.stroke(
-                Vec2::new(x_front, 0.0),
-                Vec2::new(x_front - 0.105, 1.0),
-                0.00085,
-                GOLD_RGB,
-                0.58 * edge_vis,
-            );
-        }
-    }
-
-    // Exact onboardStock exposure trim for Film road beats (leaves Beat 7 title card f1321 untouched)
-    if plan.uniforms.film_meta.x == 0 && !clay && plan.frame <= 1230 {
-        for c in &mut linear {
-            *c *= 0.80;
-        }
-    }
-
-    // Beat 7: title dim + Keel stroke text
-    if plan.frame > 1230 && !clay {
-        let mut canvas = FilmCanvas { pix: &mut linear, w, h };
-        canvas.draw_title(plan.time);
-    }
-
-#[inline]
-fn linear_to_srgb255_soft(x: f32) -> f32 {
-    let x = x.max(0.0);
-    // Preserve Bevy WetOptics AgX exposure below 0.85 while smoothly rolling off
-    // super-white gold brackets, Keel title ink (> 1.0), and halation highlights.
-    let f = if x <= 0.85 {
-        x
-    } else {
-        0.85 + 0.15 * ((x - 0.85) / 0.35).tanh()
-    };
-    let srgb = if f <= 0.0031308 {
-        12.92 * f
-    } else {
-        1.055 * f.powf(1.0 / 2.4) - 0.055
-    };
-    255.0 * srgb
-}
-
-    // Diffusion halation + soft print finish (preserving Bevy WetOptics AgX exposure)
-    let (wide, gw, gh, step) = compute_diffusion_wide(&linear, w, h);
-    let _emulsion_ready = EmulsionLut::global();
-    let physical = plan.overcast;
-    let fade = plan.fade;
-    let lift = if clay {
-        Vec3::ONE
-    } else {
-        Vec3::new(0.992, 1.004, 1.019).lerp(Vec3::new(0.988, 1.006, 0.996), physical)
-    };
-
-    let mut rgb24 = vec![0u8; w * h * 3];
-    for y in 0..h {
-        let v = (y as f32 + 0.5) / h as f32 - 0.5;
-        let sy = (y as f32 + 0.5) / step as f32 - 0.5;
-        for x in 0..w {
-            let k = y * w + x;
-            let u = (x as f32 + 0.5) / w as f32 - 0.5;
-            let edge = u * u + 0.69 * v * v;
-            // Subtle film iris vignette on top of WetOptics
-            let iris = 1.0 - (0.10 + 0.06 * physical) * edge;
-            let g = sample_plate_bilinear(&wide, gw, gh, (x as f32 + 0.5) / step as f32 - 0.5, sy);
-            let c = (linear[k] + g) * lift * iris;
-
-            let v0 = hash_bits((k as u32).wrapping_add(11571));
-            let v1 = hash_bits((k as u32).wrapping_add(plan.frame.wrapping_mul(0x9e3779b9)));
-            let grain = (((v0 & 65535) + (v0 >> 16)) as f32 - 65535.0) * (1.22 / 65535.0)
-                + (((v1 & 65535) + (v1 >> 16)) as f32 - 65535.0) * (1.76 / 65535.0);
-
-            let to_u8 = |val: f32| -> u8 {
-                ((linear_to_srgb255_soft(val) + grain) * fade + 0.5).clamp(0.0, 255.0) as u8
-            };
-            rgb24[3 * k] = to_u8(c.x);
-            rgb24[3 * k + 1] = to_u8(c.y);
-            rgb24[3 * k + 2] = to_u8(c.z);
-        }
-    }
-    rgb24
-}
 
 // ============================================================================
 // 8. Exact 45-Second Deterministic Soundtrack Synthesizer (`reference/src/audio.cpp`)
@@ -3080,7 +3198,7 @@ impl FfmpegMovieWriter {
             "-c:v",
             "libx264",
             "-threads:v",
-            "8",
+            "4",
             "-profile:v",
             "high",
             "-preset",
@@ -3251,65 +3369,222 @@ fn spawn_film_audio_thread() -> Sender<FilmAudioCmd> {
 }
 
 // ============================================================================
-// 11. Bevy 0.20.1 FilmPlugin — Interactive Playback & Offline CLI Exporter
+// 11. Bevy 0.20.1 FilmPlugin — 4-Stage HDR GPU Pipeline, Dual-Plate & 4-Subframe Export
 // ============================================================================
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FilmCacheSlot {
-    None,
+pub enum FilmGpuSlot {
     F390Beauty,
+    F390First,
+    F390Albedo,
     F390Normals,
     F390Clay,
     LiveCard,
+    AuxSecondary,
+    AuxTertiary,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FilmQueueItem {
-    pub frame: u32,
-    pub save_output: bool,
-    pub pass_override: Option<ReplayPass>,
-    pub cache_slot: FilmCacheSlot,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FilmGpuAction {
+    #[default]
+    None,
+    CaptureSlot {
+        slot: FilmGpuSlot,
+        bake_onboard_stock: bool,
+        present_last_finished: bool,
+    },
+    Compose {
+        subframe_idx: u32,
+        total_subframes: u32,
+        finalize: bool,
+        use_live_card: bool,
+        save_last_finished: bool,
+    },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ExportPhase {
-    Inactive,
-    WaitPipelines(u32),
-    Warmup(u32),
-    SettleFrame(u32),
-    AwaitScreenshot,
-    Finished,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LiveAovPhase {
-    Idle,
-    Settle { slot: FilmCacheSlot, ticks: u32, resume_play: bool, return_frame: u32 },
-    Await { slot: FilmCacheSlot, resume_play: bool, return_frame: u32 },
-}
-
-/// Extracted resource driving the real-time GPU `fs_live_compose` Core3d post-process node.
+/// Extracted resource driving the 4-stage HDR `Core3d` Film compositor pipeline.
 #[derive(Resource, ExtractResource, Clone)]
 #[extract_app(RenderApp)]
-pub struct FilmLiveGpuState {
-    pub enabled: bool,
+pub struct FilmGpuState {
+    pub action: FilmGpuAction,
     pub uniforms: FilmCompositorUniforms,
-    pub beauty_tex: Handle<Image>,
-    pub normals_tex: Handle<Image>,
-    pub clay_tex: Handle<Image>,
+    pub cam_near: f32,
     pub title_tex: Handle<Image>,
 }
 
 #[derive(Resource)]
-struct FilmLivePipelines {
+struct FilmGpuPipelines {
     _shader: Handle<Shader>,
-    layout: BindGroupLayoutDescriptor,
     sampler: Sampler,
-    pipeline_id: CachedRenderPipelineId,
-    fallback_view: TextureView,
+    blit_single_layout: BindGroupLayoutDescriptor,
+    blit_single_id: CachedRenderPipelineId,
+    blit_msaa_layout: BindGroupLayoutDescriptor,
+    blit_msaa_id: CachedRenderPipelineId,
+    compose_single_layout: BindGroupLayoutDescriptor,
+    compose_single_id: CachedRenderPipelineId,
+    compose_msaa_layout: BindGroupLayoutDescriptor,
+    compose_msaa_id: CachedRenderPipelineId,
+    accum_layout: BindGroupLayoutDescriptor,
+    accum_id: CachedRenderPipelineId,
+    extract_layout: BindGroupLayoutDescriptor,
+    extract_id: CachedRenderPipelineId,
+    blur_layout: BindGroupLayoutDescriptor,
+    blur_id: CachedRenderPipelineId,
+    finish_layout: BindGroupLayoutDescriptor,
+    finish_id: CachedRenderPipelineId,
 }
 
-fn make_1x1_rgba8_image(images: &mut Assets<Image>, srgb: bool, rgba: [u8; 4]) -> Handle<Image> {
+struct CachedGpuTex {
+    _tex: Texture,
+    view: TextureView,
+}
+
+impl CachedGpuTex {
+    fn new_hdr(device: &RenderDevice, label: &'static str, w: u32, h: u32) -> Self {
+        let tex = device.create_texture(&TextureDescriptor {
+            label: Some(label),
+            size: Extent3d {
+                width: w.max(1),
+                height: h.max(1),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba16Float,
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&TextureViewDescriptor::default());
+        Self { _tex: tex, view }
+    }
+
+    fn new_depth_fallback(device: &RenderDevice) -> Self {
+        let tex = device.create_texture(&TextureDescriptor {
+            label: Some("film_depth_fallback"),
+            size: Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Depth32Float,
+            usage: TextureUsages::TEXTURE_BINDING | TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&TextureViewDescriptor::default());
+        Self { _tex: tex, view }
+    }
+}
+
+#[derive(Resource)]
+struct FilmPersistentGpuCache {
+    w: u32,
+    h: u32,
+    f390_beauty: CachedGpuTex,
+    f390_first: CachedGpuTex,
+    f390_albedo: CachedGpuTex,
+    f390_normals: CachedGpuTex,
+    f390_clay: CachedGpuTex,
+    live_card: CachedGpuTex,
+    aux_secondary: CachedGpuTex,
+    aux_tertiary: CachedGpuTex,
+    composed: CachedGpuTex,
+    accum: CachedGpuTex,
+    last_finished: CachedGpuTex,
+    glow_a: CachedGpuTex,
+    glow_b: CachedGpuTex,
+    glow_narrow: CachedGpuTex,
+    glow_wide: CachedGpuTex,
+    fallback_color: CachedGpuTex,
+    fallback_depth: CachedGpuTex,
+    has_last_finished: bool,
+    slot_ready: [bool; 8],
+}
+
+impl FilmPersistentGpuCache {
+    fn slot_index(slot: FilmGpuSlot) -> usize {
+        match slot {
+            FilmGpuSlot::F390Beauty => 0,
+            FilmGpuSlot::F390First => 1,
+            FilmGpuSlot::F390Albedo => 2,
+            FilmGpuSlot::F390Normals => 3,
+            FilmGpuSlot::F390Clay => 4,
+            FilmGpuSlot::LiveCard => 5,
+            FilmGpuSlot::AuxSecondary => 6,
+            FilmGpuSlot::AuxTertiary => 7,
+        }
+    }
+
+    fn new_initial(device: &RenderDevice) -> Self {
+        Self::allocate(device, 1, 1)
+    }
+
+    fn allocate(device: &RenderDevice, w: u32, h: u32) -> Self {
+        let step = (h / 270).max(2);
+        let gw = w.div_ceil(step).max(1);
+        let gh = h.div_ceil(step).max(1);
+        Self {
+            w,
+            h,
+            f390_beauty: CachedGpuTex::new_hdr(device, "film_f390_beauty", w, h),
+            f390_first: CachedGpuTex::new_hdr(device, "film_f390_first", w, h),
+            f390_albedo: CachedGpuTex::new_hdr(device, "film_f390_albedo", w, h),
+            f390_normals: CachedGpuTex::new_hdr(device, "film_f390_normals", w, h),
+            f390_clay: CachedGpuTex::new_hdr(device, "film_f390_clay", w, h),
+            live_card: CachedGpuTex::new_hdr(device, "film_live_card", w, h),
+            aux_secondary: CachedGpuTex::new_hdr(device, "film_aux_secondary", w, h),
+            aux_tertiary: CachedGpuTex::new_hdr(device, "film_aux_tertiary", w, h),
+            composed: CachedGpuTex::new_hdr(device, "film_composed", w, h),
+            accum: CachedGpuTex::new_hdr(device, "film_accum", w, h),
+            last_finished: CachedGpuTex::new_hdr(device, "film_last_finished", w, h),
+            glow_a: CachedGpuTex::new_hdr(device, "film_glow_a", gw, gh),
+            glow_b: CachedGpuTex::new_hdr(device, "film_glow_b", gw, gh),
+            glow_narrow: CachedGpuTex::new_hdr(device, "film_glow_narrow", gw, gh),
+            glow_wide: CachedGpuTex::new_hdr(device, "film_glow_wide", gw, gh),
+            fallback_color: CachedGpuTex::new_hdr(device, "film_fallback_color", 1, 1),
+            fallback_depth: CachedGpuTex::new_depth_fallback(device),
+            has_last_finished: false,
+            slot_ready: [false; 8],
+        }
+    }
+
+    fn ensure_size(&mut self, device: &RenderDevice, w: u32, h: u32) {
+        if self.w != w || self.h != h {
+            *self = Self::allocate(device, w, h);
+        }
+    }
+
+    fn slot_view_raw(&self, slot: FilmGpuSlot) -> &TextureView {
+        match slot {
+            FilmGpuSlot::F390Beauty => &self.f390_beauty.view,
+            FilmGpuSlot::F390First => &self.f390_first.view,
+            FilmGpuSlot::F390Albedo => &self.f390_albedo.view,
+            FilmGpuSlot::F390Normals => &self.f390_normals.view,
+            FilmGpuSlot::F390Clay => &self.f390_clay.view,
+            FilmGpuSlot::LiveCard => &self.live_card.view,
+            FilmGpuSlot::AuxSecondary => &self.aux_secondary.view,
+            FilmGpuSlot::AuxTertiary => &self.aux_tertiary.view,
+        }
+    }
+
+    fn slot_view_if_ready(&self, slot: FilmGpuSlot) -> &TextureView {
+        if self.slot_ready[Self::slot_index(slot)] {
+            self.slot_view_raw(slot)
+        } else {
+            &self.fallback_color.view
+        }
+    }
+}
+
+fn make_1x1_hdr_image(images: &mut Assets<Image>) -> Handle<Image> {
+    let z = f16::from_f32(0.0).to_le_bytes();
+    let mut data = Vec::with_capacity(8);
+    for _ in 0..4 {
+        data.extend_from_slice(&z);
+    }
     let mut img = Image::new(
         Extent3d {
             width: 1,
@@ -3317,12 +3592,8 @@ fn make_1x1_rgba8_image(images: &mut Assets<Image>, srgb: bool, rgba: [u8; 4]) -
             depth_or_array_layers: 1,
         },
         TextureDimension::D2,
-        rgba.to_vec(),
-        if srgb {
-            TextureFormat::Rgba8UnormSrgb
-        } else {
-            TextureFormat::Rgba8Unorm
-        },
+        data,
+        TextureFormat::Rgba16Float,
         RenderAssetUsages::default(),
     );
     img.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
@@ -3332,198 +3603,6 @@ fn make_1x1_rgba8_image(images: &mut Assets<Image>, srgb: bool, rgba: [u8; 4]) -
         ..default()
     });
     images.add(img)
-}
-
-fn make_rgba8_texture_from_raw(raw: &[u8], w: u32, h: u32) -> Image {
-    let mut img = Image::new(
-        Extent3d {
-            width: w,
-            height: h,
-            depth_or_array_layers: 1,
-        },
-        TextureDimension::D2,
-        raw.to_vec(),
-        TextureFormat::Rgba8UnormSrgb,
-        RenderAssetUsages::default(),
-    );
-    img.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
-        mag_filter: ImageFilterMode::Linear,
-        min_filter: ImageFilterMode::Linear,
-        mipmap_filter: ImageFilterMode::Nearest,
-        ..default()
-    });
-    img
-}
-
-fn init_film_live_pipelines(
-    mut commands: Commands,
-    render_device: Res<RenderDevice>,
-    asset_server: Res<AssetServer>,
-    pipeline_cache: Res<PipelineCache>,
-) {
-    let layout = BindGroupLayoutDescriptor::new(
-        "film_live_compositor_layout",
-        &BindGroupLayoutEntries::with_indices(
-            ShaderStages::FRAGMENT,
-            (
-                (0, uniform_buffer::<FilmCompositorUniforms>(false)),
-                (1, sampler(SamplerBindingType::Filtering)),
-                (2, texture_2d(TextureSampleType::Float { filterable: true })),
-                (3, texture_2d(TextureSampleType::Float { filterable: true })),
-                (5, texture_2d(TextureSampleType::Float { filterable: true })),
-                (6, texture_2d(TextureSampleType::Float { filterable: true })),
-                (9, texture_2d(TextureSampleType::Float { filterable: true })),
-            ),
-        ),
-    );
-
-    let samp = render_device.create_sampler(&SamplerDescriptor {
-        label: Some("film_live_linear_sampler"),
-        mag_filter: FilterMode::Linear,
-        min_filter: FilterMode::Linear,
-        mipmap_filter: MipmapFilterMode::Nearest,
-        address_mode_u: AddressMode::ClampToEdge,
-        address_mode_v: AddressMode::ClampToEdge,
-        ..default()
-    });
-
-    let fallback_tex = render_device.create_texture(&TextureDescriptor {
-        label: Some("film_live_fallback_tex"),
-        size: Extent3d {
-            width: 1,
-            height: 1,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: TextureDimension::D2,
-        format: TextureFormat::Rgba8UnormSrgb,
-        usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
-        view_formats: &[],
-    });
-    let fallback_view = fallback_tex.create_view(&TextureViewDescriptor::default());
-
-    let shader: Handle<Shader> = asset_server.load("shaders/film_compositor.wgsl");
-    let pipeline_id = pipeline_cache.queue_render_pipeline(RenderPipelineDescriptor {
-        label: Some("film_live_compose_pipeline".into()),
-        layout: vec![layout.clone()],
-        vertex: VertexState {
-            shader: shader.clone(),
-            shader_defs: Vec::new(),
-            entry_point: Some("vs_main".into()),
-            buffers: Vec::new(),
-            constants: Vec::new(),
-        },
-        primitive: PrimitiveState {
-            cull_mode: None,
-            ..default()
-        },
-        fragment: Some(FragmentState {
-            shader: shader.clone(),
-            shader_defs: Vec::new(),
-            entry_point: Some("fs_live_compose".into()),
-            targets: vec![Some(ColorTargetState {
-                format: TextureFormat::Rgba16Float,
-                blend: None,
-                write_mask: ColorWrites::ALL,
-            })],
-            constants: Vec::new(),
-        }),
-        ..default()
-    });
-
-    commands.insert_resource(FilmLivePipelines {
-        _shader: shader,
-        layout,
-        sampler: samp,
-        pipeline_id,
-        fallback_view,
-    });
-}
-
-fn run_film_live_compositor(
-    view: ViewQuery<&ViewTarget>,
-    gpu_state: Option<Res<FilmLiveGpuState>>,
-    pipelines: Option<Res<FilmLivePipelines>>,
-    pipeline_cache: Res<PipelineCache>,
-    gpu_images: Res<RenderAssets<GpuImage>>,
-    mut ctx: RenderContext,
-) {
-    let (Some(gpu_state), Some(pipelines)) = (gpu_state, pipelines) else {
-        return;
-    };
-    if !gpu_state.enabled {
-        return;
-    }
-    let view_target = view.into_inner();
-    if view_target.main_texture_format() != TextureFormat::Rgba16Float {
-        return;
-    }
-    let Some(pipeline) = pipeline_cache.get_render_pipeline(pipelines.pipeline_id) else {
-        return;
-    };
-
-    let beauty_view = gpu_images
-        .get(&gpu_state.beauty_tex)
-        .map(|g| &g.texture_view)
-        .unwrap_or(&pipelines.fallback_view);
-    let normals_view = gpu_images
-        .get(&gpu_state.normals_tex)
-        .map(|g| &g.texture_view)
-        .unwrap_or(&pipelines.fallback_view);
-    let clay_view = gpu_images
-        .get(&gpu_state.clay_tex)
-        .map(|g| &g.texture_view)
-        .unwrap_or(&pipelines.fallback_view);
-    let title_view = gpu_images
-        .get(&gpu_state.title_tex)
-        .map(|g| &g.texture_view)
-        .unwrap_or(&pipelines.fallback_view);
-
-    let uniform_buf = ctx.render_device().create_buffer_with_data(&BufferInitDescriptor {
-        label: Some("film_live_uniform_buf"),
-        contents: bytemuck::bytes_of(&gpu_state.uniforms),
-        usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
-    });
-
-    let post_process = view_target.post_process_write();
-    let source = post_process.source;
-    let destination = post_process.destination;
-
-    let layout = pipeline_cache.get_bind_group_layout(&pipelines.layout);
-    let bg = ctx.render_device().create_bind_group(
-        "film_live_compositor_bg",
-        &layout,
-        &BindGroupEntries::with_indices((
-            (0, uniform_buf.as_entire_binding()),
-            (1, &pipelines.sampler),
-            (2, source),
-            (3, beauty_view),
-            (5, normals_view),
-            (6, clay_view),
-            (9, title_view),
-        )),
-    );
-
-    let mut pass = ctx.command_encoder().begin_render_pass(&RenderPassDescriptor {
-        label: Some("film_live_compose_pass"),
-        color_attachments: &[Some(RenderPassColorAttachment {
-            view: destination,
-            depth_slice: None,
-            resolve_target: None,
-            ops: Operations {
-                load: LoadOp::Clear(Default::default()),
-                store: StoreOp::Store,
-            },
-        })],
-        depth_stencil_attachment: None,
-        timestamp_writes: None,
-        occlusion_query_set: None,
-        multiview_mask: None,
-    });
-    pass.set_pipeline(pipeline);
-    pass.set_bind_group(0, &bg, &[]);
-    pass.draw(0..3, 0..1);
 }
 
 fn make_offscreen_render_target(w: u32, h: u32) -> Image {
@@ -3544,29 +3623,854 @@ fn make_offscreen_render_target(w: u32, h: u32) -> Image {
     img
 }
 
+fn init_film_gpu_pipelines(
+    mut commands: Commands,
+    render_device: Res<RenderDevice>,
+    asset_server: Res<AssetServer>,
+    pipeline_cache: Res<PipelineCache>,
+) {
+    let tex_flt = texture_2d(TextureSampleType::Float { filterable: true });
+    let depth_single = texture_2d(TextureSampleType::Float { filterable: false });
+    let depth_msaa = texture_2d_multisampled(TextureSampleType::Float { filterable: false });
+
+    let blit_single_layout = BindGroupLayoutDescriptor::new(
+        "film_blit_single_layout",
+        &BindGroupLayoutEntries::with_indices(
+            ShaderStages::FRAGMENT,
+            (
+                (0, uniform_buffer::<FilmCompositorUniforms>(false)),
+                (1, sampler(SamplerBindingType::Filtering)),
+                (2, tex_flt),
+                (10, depth_single),
+            ),
+        ),
+    );
+
+    let blit_msaa_layout = BindGroupLayoutDescriptor::new(
+        "film_blit_msaa_layout",
+        &BindGroupLayoutEntries::with_indices(
+            ShaderStages::FRAGMENT,
+            (
+                (0, uniform_buffer::<FilmCompositorUniforms>(false)),
+                (1, sampler(SamplerBindingType::Filtering)),
+                (2, tex_flt),
+                (11, depth_msaa),
+            ),
+        ),
+    );
+
+    let compose_single_layout = BindGroupLayoutDescriptor::new(
+        "film_compose_single_layout",
+        &BindGroupLayoutEntries::with_indices(
+            ShaderStages::FRAGMENT,
+            (
+                (0, uniform_buffer::<FilmCompositorUniforms>(false)),
+                (1, sampler(SamplerBindingType::Filtering)),
+                (2, tex_flt),
+                (3, tex_flt),
+                (4, tex_flt),
+                (5, tex_flt),
+                (6, tex_flt),
+                (7, tex_flt),
+                (8, tex_flt),
+                (9, tex_flt),
+                (10, depth_single),
+            ),
+        ),
+    );
+
+    let compose_msaa_layout = BindGroupLayoutDescriptor::new(
+        "film_compose_msaa_layout",
+        &BindGroupLayoutEntries::with_indices(
+            ShaderStages::FRAGMENT,
+            (
+                (0, uniform_buffer::<FilmCompositorUniforms>(false)),
+                (1, sampler(SamplerBindingType::Filtering)),
+                (2, tex_flt),
+                (3, tex_flt),
+                (4, tex_flt),
+                (5, tex_flt),
+                (6, tex_flt),
+                (7, tex_flt),
+                (8, tex_flt),
+                (9, tex_flt),
+                (11, depth_msaa),
+            ),
+        ),
+    );
+
+    let accum_layout = BindGroupLayoutDescriptor::new(
+        "film_accum_layout",
+        &BindGroupLayoutEntries::with_indices(
+            ShaderStages::FRAGMENT,
+            (
+                (0, uniform_buffer::<FilmCompositorUniforms>(false)),
+                (1, sampler(SamplerBindingType::Filtering)),
+                (2, tex_flt),
+            ),
+        ),
+    );
+
+    let extract_layout = BindGroupLayoutDescriptor::new(
+        "film_extract_layout",
+        &BindGroupLayoutEntries::with_indices(
+            ShaderStages::FRAGMENT,
+            (
+                (0, uniform_buffer::<FilmCompositorUniforms>(false)),
+                (1, sampler(SamplerBindingType::Filtering)),
+                (2, tex_flt),
+            ),
+        ),
+    );
+
+    let blur_layout = BindGroupLayoutDescriptor::new(
+        "film_blur_layout",
+        &BindGroupLayoutEntries::with_indices(
+            ShaderStages::FRAGMENT,
+            (
+                (0, uniform_buffer::<FilmCompositorUniforms>(false)),
+                (1, sampler(SamplerBindingType::Filtering)),
+                (2, tex_flt),
+                (3, tex_flt),
+            ),
+        ),
+    );
+
+    let finish_layout = BindGroupLayoutDescriptor::new(
+        "film_finish_layout",
+        &BindGroupLayoutEntries::with_indices(
+            ShaderStages::FRAGMENT,
+            (
+                (0, uniform_buffer::<FilmCompositorUniforms>(false)),
+                (1, sampler(SamplerBindingType::Filtering)),
+                (2, tex_flt),
+                (8, tex_flt),
+            ),
+        ),
+    );
+
+    let samp = render_device.create_sampler(&SamplerDescriptor {
+        label: Some("film_linear_sampler"),
+        mag_filter: FilterMode::Linear,
+        min_filter: FilterMode::Linear,
+        mipmap_filter: MipmapFilterMode::Nearest,
+        address_mode_u: AddressMode::ClampToEdge,
+        address_mode_v: AddressMode::ClampToEdge,
+        ..default()
+    });
+
+    let shader: Handle<Shader> = asset_server.load("shaders/film_compositor.wgsl");
+
+    let queue_pipe = |label: &'static str,
+                      entry: &'static str,
+                      layout: &BindGroupLayoutDescriptor,
+                      blend: Option<BlendState>| {
+        pipeline_cache.queue_render_pipeline(RenderPipelineDescriptor {
+            label: Some(label.into()),
+            layout: vec![layout.clone()],
+            vertex: VertexState {
+                shader: shader.clone(),
+                shader_defs: Vec::new(),
+                entry_point: Some("vs_main".into()),
+                buffers: Vec::new(),
+                constants: Vec::new(),
+            },
+            primitive: PrimitiveState {
+                cull_mode: None,
+                ..default()
+            },
+            fragment: Some(FragmentState {
+                shader: shader.clone(),
+                shader_defs: Vec::new(),
+                entry_point: Some(entry.into()),
+                targets: vec![Some(ColorTargetState {
+                    format: TextureFormat::Rgba16Float,
+                    blend,
+                    write_mask: ColorWrites::ALL,
+                })],
+                constants: Vec::new(),
+            }),
+            ..default()
+        })
+    };
+
+    let additive = Some(BlendState {
+        color: BlendComponent {
+            src_factor: BlendFactor::One,
+            dst_factor: BlendFactor::One,
+            operation: BlendOperation::Add,
+        },
+        alpha: BlendComponent::REPLACE,
+    });
+
+    let blit_single_id = queue_pipe(
+        "film_blit_single_pipe",
+        "fs_blit_copy_single",
+        &blit_single_layout,
+        None,
+    );
+    let blit_msaa_id = queue_pipe(
+        "film_blit_msaa_pipe",
+        "fs_blit_copy_msaa",
+        &blit_msaa_layout,
+        None,
+    );
+    let compose_single_id = queue_pipe(
+        "film_compose_single_pipe",
+        "fs_compose_single",
+        &compose_single_layout,
+        None,
+    );
+    let compose_msaa_id = queue_pipe(
+        "film_compose_msaa_pipe",
+        "fs_compose_msaa",
+        &compose_msaa_layout,
+        None,
+    );
+    let accum_id = queue_pipe("film_accum_pipe", "fs_accum_add", &accum_layout, additive);
+    let extract_id = queue_pipe(
+        "film_extract_pipe",
+        "fs_halation_extract",
+        &extract_layout,
+        None,
+    );
+    let blur_id = queue_pipe("film_blur_pipe", "fs_halation_blur", &blur_layout, None);
+    let finish_id = queue_pipe("film_finish_pipe", "fs_finish", &finish_layout, None);
+
+    commands.insert_resource(FilmPersistentGpuCache::new_initial(&render_device));
+    commands.insert_resource(FilmGpuPipelines {
+        _shader: shader,
+        sampler: samp,
+        blit_single_layout,
+        blit_single_id,
+        blit_msaa_layout,
+        blit_msaa_id,
+        compose_single_layout,
+        compose_single_id,
+        compose_msaa_layout,
+        compose_msaa_id,
+        accum_layout,
+        accum_id,
+        extract_layout,
+        extract_id,
+        blur_layout,
+        blur_id,
+        finish_layout,
+        finish_id,
+    });
+}
+
+fn run_film_compositor(
+    view: ViewQuery<(
+        &ViewTarget,
+        &Msaa,
+        &WetOpticsSettings,
+        Option<&ViewDepthStencilTexture>,
+        Option<&ViewPrepassTextures>,
+    )>,
+    gpu_state: Option<Res<FilmGpuState>>,
+    pipelines: Option<Res<FilmGpuPipelines>>,
+    mut cache: Option<ResMut<FilmPersistentGpuCache>>,
+    pipeline_cache: Res<PipelineCache>,
+    gpu_images: Res<RenderAssets<GpuImage>>,
+    mut ctx: RenderContext,
+) {
+    let (Some(gpu_state), Some(pipelines), Some(cache)) =
+        (gpu_state, pipelines, cache.as_deref_mut())
+    else {
+        return;
+    };
+    if matches!(gpu_state.action, FilmGpuAction::None) {
+        return;
+    }
+
+    let (view_target, msaa, _wet_optics, view_depth, prepass) = view.into_inner();
+    if view_target.main_texture_format() != TextureFormat::Rgba16Float {
+        return;
+    }
+
+    let (
+        Some(blit_single_pipe),
+        Some(blit_msaa_pipe),
+        Some(compose_single_pipe),
+        Some(compose_msaa_pipe),
+        Some(accum_pipe),
+        Some(extract_pipe),
+        Some(blur_pipe),
+        Some(finish_pipe),
+    ) = (
+        pipeline_cache.get_render_pipeline(pipelines.blit_single_id),
+        pipeline_cache.get_render_pipeline(pipelines.blit_msaa_id),
+        pipeline_cache.get_render_pipeline(pipelines.compose_single_id),
+        pipeline_cache.get_render_pipeline(pipelines.compose_msaa_id),
+        pipeline_cache.get_render_pipeline(pipelines.accum_id),
+        pipeline_cache.get_render_pipeline(pipelines.extract_id),
+        pipeline_cache.get_render_pipeline(pipelines.blur_id),
+        pipeline_cache.get_render_pipeline(pipelines.finish_id),
+    )
+    else {
+        return;
+    };
+
+    let size = view_target.main_texture().size();
+    cache.ensure_size(ctx.render_device(), size.width, size.height);
+
+    // Prefer full-scene ViewDepthStencilTexture (includes cabin, road & foliage) and fall back
+    // to ViewPrepassTextures if unavailable. Dispatch MSAA vs single-sample pipeline cleanly.
+    let depth_view_opt = view_depth
+        .and_then(|d| d.attachment.depth_stencil_views().depth_only_view())
+        .or_else(|| prepass.and_then(|p| p.depth_only_view()));
+    let has_depth = depth_view_opt.is_some();
+    let use_msaa_depth = has_depth && msaa.samples() > 1;
+    let cam_near = if has_depth { gpu_state.cam_near } else { 0.0 };
+
+    let blit_single_bgl = pipeline_cache.get_bind_group_layout(&pipelines.blit_single_layout);
+    let blit_msaa_bgl = pipeline_cache.get_bind_group_layout(&pipelines.blit_msaa_layout);
+
+    match gpu_state.action {
+        FilmGpuAction::None => {}
+        FilmGpuAction::CaptureSlot {
+            slot,
+            bake_onboard_stock,
+            present_last_finished,
+        } => {
+            let mut u = gpu_state.uniforms;
+            u.res_time_exp.x = size.width as f32;
+            u.res_time_exp.y = size.height as f32;
+            u.film_meta.z = if bake_onboard_stock { 32u32 } else { 0u32 };
+            u.title_params.w = cam_near;
+
+            let ubuf = ctx.render_device().create_buffer_with_data(&BufferInitDescriptor {
+                label: Some("film_capture_u"),
+                contents: bytemuck::bytes_of(&u),
+                usage: BufferUsages::UNIFORM,
+            });
+            let (cap_pipe, bg) = if use_msaa_depth {
+                let bg = ctx.render_device().create_bind_group(
+                    "film_capture_msaa_bg",
+                    &blit_msaa_bgl,
+                    &BindGroupEntries::with_indices((
+                        (0, ubuf.as_entire_binding()),
+                        (1, &pipelines.sampler),
+                        (2, view_target.main_texture_view()),
+                        (11, depth_view_opt.unwrap()),
+                    )),
+                );
+                (blit_msaa_pipe, bg)
+            } else {
+                let bg = ctx.render_device().create_bind_group(
+                    "film_capture_single_bg",
+                    &blit_single_bgl,
+                    &BindGroupEntries::with_indices((
+                        (0, ubuf.as_entire_binding()),
+                        (1, &pipelines.sampler),
+                        (2, view_target.main_texture_view()),
+                        (10, depth_view_opt.unwrap_or(&cache.fallback_depth.view)),
+                    )),
+                );
+                (blit_single_pipe, bg)
+            };
+            let dst_view = cache.slot_view_raw(slot);
+            {
+                let mut pass = ctx.command_encoder().begin_render_pass(&RenderPassDescriptor {
+                    label: Some("film_capture_slot_pass"),
+                    color_attachments: &[Some(RenderPassColorAttachment {
+                        view: dst_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: Operations {
+                            load: LoadOp::Clear(Default::default()),
+                            store: StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(cap_pipe);
+                pass.set_bind_group(0, &bg, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            cache.slot_ready[FilmPersistentGpuCache::slot_index(slot)] = true;
+
+            if present_last_finished && cache.has_last_finished {
+                let mut pres_u = u;
+                pres_u.film_meta.z = 0;
+                let pubuf = ctx.render_device().create_buffer_with_data(&BufferInitDescriptor {
+                    label: Some("film_present_last_u"),
+                    contents: bytemuck::bytes_of(&pres_u),
+                    usage: BufferUsages::UNIFORM,
+                });
+                let pbg = ctx.render_device().create_bind_group(
+                    "film_present_last_bg",
+                    &blit_single_bgl,
+                    &BindGroupEntries::with_indices((
+                        (0, pubuf.as_entire_binding()),
+                        (1, &pipelines.sampler),
+                        (2, &cache.last_finished.view),
+                        (10, &cache.fallback_depth.view),
+                    )),
+                );
+                let pp = view_target.post_process_write();
+                let mut pass = ctx.command_encoder().begin_render_pass(&RenderPassDescriptor {
+                    label: Some("film_present_last_pass"),
+                    color_attachments: &[Some(RenderPassColorAttachment {
+                        view: pp.destination,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: Operations {
+                            load: LoadOp::Clear(Default::default()),
+                            store: StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(blit_single_pipe);
+                pass.set_bind_group(0, &pbg, &[]);
+                pass.draw(0..3, 0..1);
+            }
+        }
+        FilmGpuAction::Compose {
+            subframe_idx,
+            total_subframes,
+            finalize,
+            use_live_card,
+            save_last_finished,
+        } => {
+            let mut u = gpu_state.uniforms;
+            u.res_time_exp.x = size.width as f32;
+            u.res_time_exp.y = size.height as f32;
+            u.title_params.w = cam_near;
+            let mode = u.film_meta.x;
+
+            // Bind exact AOV plates per beat mode
+            let secondary_view = match mode {
+                1 => {
+                    if use_live_card {
+                        cache.slot_view_if_ready(FilmGpuSlot::LiveCard)
+                    } else {
+                        cache.slot_view_if_ready(FilmGpuSlot::F390Beauty)
+                    }
+                }
+                _ => cache.slot_view_if_ready(FilmGpuSlot::AuxSecondary),
+            };
+            let albedo_view = match mode {
+                0 => cache.slot_view_if_ready(FilmGpuSlot::AuxTertiary), // Beat 6b Droplets
+                1 => cache.slot_view_if_ready(FilmGpuSlot::F390Albedo),
+                _ => &cache.fallback_color.view,
+            };
+            let normal_view = if mode == 1 {
+                cache.slot_view_if_ready(FilmGpuSlot::F390Normals)
+            } else {
+                &cache.fallback_color.view
+            };
+            let clay_view = match mode {
+                1 => cache.slot_view_if_ready(FilmGpuSlot::F390Clay),
+                4 => cache.slot_view_if_ready(FilmGpuSlot::AuxTertiary), // Beat 6a ONBOARD Clay
+                _ => &cache.fallback_color.view,
+            };
+            let title_or_first_view = if mode == 1 {
+                cache.slot_view_if_ready(FilmGpuSlot::F390First)
+            } else {
+                gpu_images
+                    .get(&gpu_state.title_tex)
+                    .map(|g| &g.texture_view)
+                    .unwrap_or(&cache.fallback_color.view)
+            };
+
+            // Mark dual-plate validity flag for Beat 4 wipe
+            if mode == 2 && cache.slot_ready[FilmPersistentGpuCache::slot_index(FilmGpuSlot::AuxSecondary)] {
+                u.film_meta.z |= 16u32;
+            }
+
+            // Stage 1: fs_compose_msaa / fs_compose_single -> cache.composed
+            let compose_ubuf = ctx.render_device().create_buffer_with_data(&BufferInitDescriptor {
+                label: Some("film_compose_u"),
+                contents: bytemuck::bytes_of(&u),
+                usage: BufferUsages::UNIFORM,
+            });
+            let (comp_pipe, compose_bg) = if use_msaa_depth {
+                let bgl = pipeline_cache.get_bind_group_layout(&pipelines.compose_msaa_layout);
+                let bg = ctx.render_device().create_bind_group(
+                    "film_compose_msaa_bg",
+                    &bgl,
+                    &BindGroupEntries::with_indices((
+                        (0, compose_ubuf.as_entire_binding()),
+                        (1, &pipelines.sampler),
+                        (2, view_target.main_texture_view()),
+                        (3, secondary_view),
+                        (4, albedo_view),
+                        (5, normal_view),
+                        (6, clay_view),
+                        (7, &cache.fallback_color.view),
+                        (8, &cache.fallback_color.view),
+                        (9, title_or_first_view),
+                        (11, depth_view_opt.unwrap()),
+                    )),
+                );
+                (compose_msaa_pipe, bg)
+            } else {
+                let bgl = pipeline_cache.get_bind_group_layout(&pipelines.compose_single_layout);
+                let bg = ctx.render_device().create_bind_group(
+                    "film_compose_single_bg",
+                    &bgl,
+                    &BindGroupEntries::with_indices((
+                        (0, compose_ubuf.as_entire_binding()),
+                        (1, &pipelines.sampler),
+                        (2, view_target.main_texture_view()),
+                        (3, secondary_view),
+                        (4, albedo_view),
+                        (5, normal_view),
+                        (6, clay_view),
+                        (7, &cache.fallback_color.view),
+                        (8, &cache.fallback_color.view),
+                        (9, title_or_first_view),
+                        (10, depth_view_opt.unwrap_or(&cache.fallback_depth.view)),
+                    )),
+                );
+                (compose_single_pipe, bg)
+            };
+            {
+                let mut pass = ctx.command_encoder().begin_render_pass(&RenderPassDescriptor {
+                    label: Some("film_stage1_compose"),
+                    color_attachments: &[Some(RenderPassColorAttachment {
+                        view: &cache.composed.view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: Operations {
+                            load: LoadOp::Clear(Default::default()),
+                            store: StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(comp_pipe);
+                pass.set_bind_group(0, &compose_bg, &[]);
+                pass.draw(0..3, 0..1);
+            }
+
+            // Optional Multi-Subframe Temporal Shutter Accumulation
+            let use_accum = total_subframes > 1;
+            if use_accum {
+                let mut acc_u = u;
+                acc_u.res_time_exp.w = 1.0 / (total_subframes as f32);
+                let acc_bgl = pipeline_cache.get_bind_group_layout(&pipelines.accum_layout);
+                let acc_ubuf = ctx.render_device().create_buffer_with_data(&BufferInitDescriptor {
+                    label: Some("film_accum_u"),
+                    contents: bytemuck::bytes_of(&acc_u),
+                    usage: BufferUsages::UNIFORM,
+                });
+                let acc_bg = ctx.render_device().create_bind_group(
+                    "film_accum_bg",
+                    &acc_bgl,
+                    &BindGroupEntries::with_indices((
+                        (0, acc_ubuf.as_entire_binding()),
+                        (1, &pipelines.sampler),
+                        (2, &cache.composed.view),
+                    )),
+                );
+                let load_op = if subframe_idx == 0 {
+                    LoadOp::Clear(Default::default())
+                } else {
+                    LoadOp::Load
+                };
+                let mut pass = ctx.command_encoder().begin_render_pass(&RenderPassDescriptor {
+                    label: Some("film_shutter_accum"),
+                    color_attachments: &[Some(RenderPassColorAttachment {
+                        view: &cache.accum.view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: Operations {
+                            load: load_op,
+                            store: StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(accum_pipe);
+                pass.set_bind_group(0, &acc_bg, &[]);
+                pass.draw(0..3, 0..1);
+
+                if !finalize {
+                    return;
+                }
+            }
+
+            let halation_src = if use_accum {
+                &cache.accum.view
+            } else {
+                &cache.composed.view
+            };
+
+            // Stage 2: Exact Diffusion Halation Extract -> glow_a
+            let extract_bgl = pipeline_cache.get_bind_group_layout(&pipelines.extract_layout);
+            let extract_bg = ctx.render_device().create_bind_group(
+                "film_extract_bg",
+                &extract_bgl,
+                &BindGroupEntries::with_indices((
+                    (0, compose_ubuf.as_entire_binding()),
+                    (1, &pipelines.sampler),
+                    (2, halation_src),
+                )),
+            );
+            {
+                let mut pass = ctx.command_encoder().begin_render_pass(&RenderPassDescriptor {
+                    label: Some("film_stage2_halation_extract"),
+                    color_attachments: &[Some(RenderPassColorAttachment {
+                        view: &cache.glow_a.view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: Operations {
+                            load: LoadOp::Clear(Default::default()),
+                            store: StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(extract_pipe);
+                pass.set_bind_group(0, &extract_bg, &[]);
+                pass.draw(0..3, 0..1);
+            }
+
+            // Stage 3: 4-Pass Separable 2-Radius Diffusion Blur (stride=1 narrow, stride=4 wide+combine)
+            let blur_bgl = pipeline_cache.get_bind_group_layout(&pipelines.blur_layout);
+            let blur_steps: [(u32, f32, &TextureView, &TextureView, &TextureView); 4] = [
+                (1, 1.0, &cache.glow_a.view, &cache.fallback_color.view, &cache.glow_b.view),
+                (2, 1.0, &cache.glow_b.view, &cache.fallback_color.view, &cache.glow_narrow.view),
+                (1, 4.0, &cache.glow_narrow.view, &cache.fallback_color.view, &cache.glow_b.view),
+                (3, 4.0, &cache.glow_b.view, &cache.glow_narrow.view, &cache.glow_wide.view),
+            ];
+            for (pass_kind, stride, src_a, src_b, dst_v) in blur_steps {
+                let mut bu = u;
+                bu.film_meta.w = pass_kind;
+                bu.grade.w = stride;
+                let bubuf = ctx.render_device().create_buffer_with_data(&BufferInitDescriptor {
+                    label: Some("film_blur_u"),
+                    contents: bytemuck::bytes_of(&bu),
+                    usage: BufferUsages::UNIFORM,
+                });
+                let bbg = ctx.render_device().create_bind_group(
+                    "film_blur_bg",
+                    &blur_bgl,
+                    &BindGroupEntries::with_indices((
+                        (0, bubuf.as_entire_binding()),
+                        (1, &pipelines.sampler),
+                        (2, src_a),
+                        (3, src_b),
+                    )),
+                );
+                let mut pass = ctx.command_encoder().begin_render_pass(&RenderPassDescriptor {
+                    label: Some("film_stage3_halation_blur"),
+                    color_attachments: &[Some(RenderPassColorAttachment {
+                        view: dst_v,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: Operations {
+                            load: LoadOp::Clear(Default::default()),
+                            store: StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(blur_pipe);
+                pass.set_bind_group(0, &bbg, &[]);
+                pass.draw(0..3, 0..1);
+            }
+
+            // Stage 4: Exact Emulsion + Vignette + Lift + Grain + Fade -> Rgba16Float linear output
+            let mut fin_u = u;
+            fin_u.film_meta.z |= 4u32; // output_linear = true for Rgba16Float ViewTarget
+            let finish_bgl = pipeline_cache.get_bind_group_layout(&pipelines.finish_layout);
+            let fin_ubuf = ctx.render_device().create_buffer_with_data(&BufferInitDescriptor {
+                label: Some("film_finish_u"),
+                contents: bytemuck::bytes_of(&fin_u),
+                usage: BufferUsages::UNIFORM,
+            });
+            let fin_bg = ctx.render_device().create_bind_group(
+                "film_finish_bg",
+                &finish_bgl,
+                &BindGroupEntries::with_indices((
+                    (0, fin_ubuf.as_entire_binding()),
+                    (1, &pipelines.sampler),
+                    (2, halation_src),
+                    (8, &cache.glow_wide.view),
+                )),
+            );
+
+            if save_last_finished {
+                {
+                    let mut pass = ctx.command_encoder().begin_render_pass(&RenderPassDescriptor {
+                        label: Some("film_stage4_finish_cache"),
+                        color_attachments: &[Some(RenderPassColorAttachment {
+                            view: &cache.last_finished.view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: Operations {
+                                load: LoadOp::Clear(Default::default()),
+                                store: StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    pass.set_pipeline(finish_pipe);
+                    pass.set_bind_group(0, &fin_bg, &[]);
+                    pass.draw(0..3, 0..1);
+                }
+                cache.has_last_finished = true;
+
+                let mut copy_u = u;
+                copy_u.film_meta.z = 0;
+                let cubuf = ctx.render_device().create_buffer_with_data(&BufferInitDescriptor {
+                    label: Some("film_present_u"),
+                    contents: bytemuck::bytes_of(&copy_u),
+                    usage: BufferUsages::UNIFORM,
+                });
+                let cbg = ctx.render_device().create_bind_group(
+                    "film_present_bg",
+                    &blit_single_bgl,
+                    &BindGroupEntries::with_indices((
+                        (0, cubuf.as_entire_binding()),
+                        (1, &pipelines.sampler),
+                        (2, &cache.last_finished.view),
+                        (10, &cache.fallback_depth.view),
+                    )),
+                );
+                let pp = view_target.post_process_write();
+                let mut pass = ctx.command_encoder().begin_render_pass(&RenderPassDescriptor {
+                    label: Some("film_stage4_present"),
+                    color_attachments: &[Some(RenderPassColorAttachment {
+                        view: pp.destination,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: Operations {
+                            load: LoadOp::Clear(Default::default()),
+                            store: StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(blit_single_pipe);
+                pass.set_bind_group(0, &cbg, &[]);
+                pass.draw(0..3, 0..1);
+            } else {
+                let pp = view_target.post_process_write();
+                let mut pass = ctx.command_encoder().begin_render_pass(&RenderPassDescriptor {
+                    label: Some("film_stage4_finish"),
+                    color_attachments: &[Some(RenderPassColorAttachment {
+                        view: pp.destination,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: Operations {
+                            load: LoadOp::Clear(Default::default()),
+                            store: StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(finish_pipe);
+                pass.set_bind_group(0, &fin_bg, &[]);
+                pass.draw(0..3, 0..1);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FilmStepKind {
+    CaptureSlot {
+        slot: FilmGpuSlot,
+        bake_onboard_stock: bool,
+        force_onboard_cam: bool,
+        force_studio_orbit: Option<bool>,
+        aov_mode: FilmAovMode,
+        replay_pass: ReplayPass,
+    },
+    Subframe {
+        subframe_idx: u32,
+        total_subframes: u32,
+        finalize: bool,
+        save_output: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FilmExportStep {
+    frame: u32,
+    survey_plate: Option<u32>,
+    shutter: f32,
+    kind: FilmStepKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExportPhase {
+    Inactive,
+    WaitPipelines(u32),
+    Warmup(u32),
+    SettleStep(u32),
+    ExecuteGpuStep,
+    AwaitScreenshot,
+    Finished,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LiveCaptureJob {
+    frame: u32,
+    slot: FilmGpuSlot,
+    bake_onboard_stock: bool,
+    force_onboard_cam: bool,
+    force_studio_orbit: Option<bool>,
+    aov_mode: FilmAovMode,
+    replay_pass: ReplayPass,
+    settle_ticks: u32,
+}
+
 #[derive(Resource)]
 pub struct FilmRuntimeState {
     pub active_plan: FilmBeatPlan,
     pub compositor_shader: Option<Handle<Shader>>,
     pub clay: bool,
-    pub frame_queue: Vec<FilmQueueItem>,
-    pub queue_index: usize,
+    pub shutter_samples: u32,
+    pub crf: u32,
+    step_queue: Vec<FilmExportStep>,
+    step_index: usize,
     export_phase: ExportPhase,
-    pub export_use_gpu_compositor: bool,
     pub offscreen_target: Option<Handle<Image>>,
     offscreen_attached: bool,
-    last_export_view: Option<FilmView>,
-    last_export_pass: Option<ReplayPass>,
-    last_export_frame: u32,
-    live_aov_phase: LiveAovPhase,
-    live_has_beauty: bool,
-    live_has_normals: bool,
-    live_has_clay: bool,
+    last_step_view: Option<FilmView>,
+    last_step_pass: Option<ReplayPass>,
+    last_step_aov: Option<FilmAovMode>,
+    last_step_frame: u32,
+    live_f390_ready: bool,
+    live_card_frame: u32,
+    live_aux_frame: u32,
+    live_jobs: Vec<LiveCaptureJob>,
+    live_saved_playing: bool,
     last_title_frame: u32,
-    pub frozen_f390_linear: Option<Vec<Vec3>>,
-    pub frozen_f390_normals: Option<Vec<Vec3>>,
-    pub frozen_f390_clay: Option<Vec<Vec3>>,
-    pub live_card_linear: Option<Vec<Vec3>>,
     pub movie_writer: Option<FfmpegMovieWriter>,
     audio_tx: Option<Sender<FilmAudioCmd>>,
     pub audio_started: bool,
@@ -3576,25 +4480,34 @@ pub struct FilmRuntimeState {
     pub wav_only_exit: bool,
 }
 
-#[derive(Component)]
-struct FilmTitleRoot;
+fn parse_u32_list(spec: &str, max_v: u32) -> Vec<u32> {
+    let mut out = Vec::new();
+    for part in spec.split(',') {
+        let p = part.trim();
+        if let Some((a, b)) = p.split_once('-') {
+            if let (Ok(s), Ok(e)) = (a.trim().parse::<u32>(), b.trim().parse::<u32>()) {
+                let s = s.clamp(1, max_v);
+                let e = e.clamp(s, max_v);
+                out.extend(s..=e);
+            }
+        } else if let Ok(v) = p.parse::<u32>() {
+            out.push(v.clamp(1, max_v));
+        }
+    }
+    out
+}
 
-#[derive(Component)]
-struct FilmTitleHeading;
-
-#[derive(Component)]
-struct FilmTitleSub;
-
-/// Parse extra film CLI flags (`--film-stills`, `--film-screens`, `--clay`, comma `--frames`)
-/// directly from `std::env::args()` without modifying `src/main.rs` or `src/types.rs`.
-/// Automatically injects silent prerequisite captures of F390 (for Beat 2) and `f - 90`
-/// (for Beat 3) so the 3D projected card always has an exact rendered onboard negative.
-fn parse_extra_cli_frames(cfg: &FilmConfig) -> (Vec<FilmQueueItem>, bool, bool, bool) {
+/// Parse extra film CLI flags (`--film-stills`, `--film-screens`, `--survey`, `--clay`,
+/// `--shutter-samples N`, `--crf N`, comma `--frames`) and build the multi-pass GPU export queue.
+fn parse_extra_cli_frames(cfg: &FilmConfig) -> (Vec<FilmExportStep>, bool, u32, u32, bool, bool) {
     let args: Vec<String> = std::env::args().collect();
     let mut stills = false;
     let mut screens = false;
     let mut clay = false;
     let mut explicit_frames: Option<String> = None;
+    let mut survey_spec: Option<String> = None;
+    let mut shutter_samples: u32 = 4;
+    let mut crf: u32 = 14;
     let mut exit_after = false;
 
     let mut i = 1;
@@ -3608,13 +4521,65 @@ fn parse_extra_cli_frames(cfg: &FilmConfig) -> (Vec<FilmQueueItem>, bool, bool, 
                 explicit_frames = Some(args[i + 1].clone());
                 i += 1;
             }
+            "--survey" if i + 1 < args.len() => {
+                survey_spec = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--shutter-samples" if i + 1 < args.len() => {
+                if let Ok(n) = args[i + 1].parse::<u32>() {
+                    shutter_samples = n.clamp(1, 16);
+                }
+                i += 1;
+            }
+            "--crf" if i + 1 < args.len() => {
+                if let Ok(c) = args[i + 1].parse::<u32>() {
+                    crf = c.clamp(0, 32);
+                }
+                i += 1;
+            }
             other => {
                 if let Some(val) = other.strip_prefix("--frames=") {
                     explicit_frames = Some(val.to_string());
+                } else if let Some(val) = other.strip_prefix("--survey=") {
+                    survey_spec = Some(val.to_string());
+                } else if let Some(val) = other.strip_prefix("--shutter-samples=") {
+                    if let Ok(n) = val.parse::<u32>() {
+                        shutter_samples = n.clamp(1, 16);
+                    }
+                } else if let Some(val) = other.strip_prefix("--crf=") {
+                    if let Ok(c) = val.parse::<u32>() {
+                        crf = c.clamp(0, 32);
+                    }
                 }
             }
         }
         i += 1;
+    }
+
+    let mut steps = Vec::new();
+
+    if let Some(spec) = survey_spec {
+        let plates = parse_u32_list(&spec, SURVEY_PLATES.len() as u32);
+        for plate_idx in plates {
+            let plan = plan_survey_frame(plate_idx, cfg.width, cfg.height, clay);
+            let n = if plan.instantaneous { 1 } else { shutter_samples.min(2) };
+            let sh = if plan.view.is_studio() { STUDIO_SHUTTER } else { ROAD_SHUTTER };
+            for s in 0..n {
+                steps.push(FilmExportStep {
+                    frame: plate_idx,
+                    survey_plate: Some(plate_idx),
+                    shutter: if n > 1 { sh } else { 0.0 },
+                    kind: FilmStepKind::Subframe {
+                        subframe_idx: s,
+                        total_subframes: n,
+                        finalize: s + 1 == n,
+                        save_output: s + 1 == n,
+                    },
+                });
+            }
+        }
+        let is_export = !steps.is_empty();
+        return (steps, clay, shutter_samples, crf, is_export, exit_after || is_export);
     }
 
     let mut raw_list = Vec::new();
@@ -3623,85 +4588,192 @@ fn parse_extra_cli_frames(cfg: &FilmConfig) -> (Vec<FilmQueueItem>, bool, bool, 
     } else if screens {
         raw_list.extend_from_slice(&FILM_COMPARISON_FRAMES);
     } else if let Some(spec) = explicit_frames {
-        for part in spec.split(',') {
-            let p = part.trim();
-            if let Some((a, b)) = p.split_once('-') {
-                if let (Ok(s), Ok(e)) = (a.trim().parse::<u32>(), b.trim().parse::<u32>()) {
-                    let s = s.clamp(1, FILM_TOTAL_FRAMES);
-                    let e = e.clamp(s, FILM_TOTAL_FRAMES);
-                    raw_list.extend(s..=e);
-                }
-            } else if let Ok(v) = p.parse::<u32>() {
-                raw_list.push(v.clamp(1, FILM_TOTAL_FRAMES));
-            }
-        }
+        raw_list.extend(parse_u32_list(&spec, FILM_TOTAL_FRAMES));
     } else if cfg.export_dir.is_some() || cfg.export_mp4.is_some() {
         raw_list.extend(
             cfg.start_frame.clamp(1, FILM_TOTAL_FRAMES)..=cfg.end_frame.clamp(1, FILM_TOTAL_FRAMES),
         );
     }
 
-    let mut queue = Vec::with_capacity(raw_list.len() + 10);
-    let mut has_f390 = false;
     let mut has_f390_aovs = false;
     for f in raw_list {
-        if (391..=480).contains(&f) {
-            if !has_f390 {
-                queue.push(FilmQueueItem {
-                    frame: 390,
-                    save_output: false,
-                    pass_override: Some(ReplayPass::Regular),
-                    cache_slot: FilmCacheSlot::F390Beauty,
-                });
-                has_f390 = true;
+        let base_plan = plan_frame(f, cfg.width, cfg.height, clay);
+
+        // Beat 2: ensure all 5 real F390 AOV plates are captured once into GPU slots
+        if (391..=480).contains(&f) && !has_f390_aovs {
+            steps.push(FilmExportStep {
+                frame: 390,
+                survey_plate: None,
+                shutter: 0.0,
+                kind: FilmStepKind::CaptureSlot {
+                    slot: FilmGpuSlot::F390Beauty,
+                    bake_onboard_stock: !clay,
+                    force_onboard_cam: true,
+                    force_studio_orbit: Some(false),
+                    aov_mode: if clay { FilmAovMode::SelectiveClayBeat4 } else { FilmAovMode::None },
+                    replay_pass: ReplayPass::Regular,
+                },
+            });
+            if !clay {
+                for (slot, aov) in [
+                    (FilmGpuSlot::F390First, FilmAovMode::FirstBounce),
+                    (FilmGpuSlot::F390Albedo, FilmAovMode::Albedo),
+                    (FilmGpuSlot::F390Normals, FilmAovMode::FilmNormals),
+                    (FilmGpuSlot::F390Clay, FilmAovMode::SelectiveClayBeat4),
+                ] {
+                    steps.push(FilmExportStep {
+                        frame: 390,
+                        survey_plate: None,
+                        shutter: 0.0,
+                        kind: FilmStepKind::CaptureSlot {
+                            slot,
+                            bake_onboard_stock: false,
+                            force_onboard_cam: true,
+                            force_studio_orbit: Some(false),
+                            aov_mode: aov,
+                            replay_pass: ReplayPass::Regular,
+                        },
+                    });
+                }
             }
-            if !has_f390_aovs && !clay {
-                queue.push(FilmQueueItem {
-                    frame: 390,
-                    save_output: false,
-                    pass_override: Some(ReplayPass::Normals),
-                    cache_slot: FilmCacheSlot::F390Normals,
-                });
-                queue.push(FilmQueueItem {
-                    frame: 390,
-                    save_output: false,
-                    pass_override: Some(ReplayPass::Clay),
-                    cache_slot: FilmCacheSlot::F390Clay,
-                });
-                has_f390_aovs = true;
-            }
-        } else if (481..=690).contains(&f) {
-            queue.push(FilmQueueItem {
+            has_f390_aovs = true;
+        }
+
+        // Beat 3: capture live moving f-90 onboard negative into dedicated LiveCard slot
+        if (481..=690).contains(&f) {
+            steps.push(FilmExportStep {
                 frame: f - 90,
-                save_output: false,
-                pass_override: Some(ReplayPass::Regular),
-                cache_slot: FilmCacheSlot::LiveCard,
+                survey_plate: None,
+                shutter: 0.0,
+                kind: FilmStepKind::CaptureSlot {
+                    slot: FilmGpuSlot::LiveCard,
+                    bake_onboard_stock: !clay,
+                    force_onboard_cam: true,
+                    force_studio_orbit: Some(false),
+                    aov_mode: if clay { FilmAovMode::SelectiveClayBeat4 } else { FilmAovMode::None },
+                    replay_pass: ReplayPass::Regular,
+                },
             });
         }
-        if f == 390 {
-            has_f390 = true;
+
+        // Beat 4: capture aligned SelectiveClayBeat4 plate when diagonal wipe is active
+        if (691..=870).contains(&f) && !clay && base_plan.wipe > 0.001 && base_plan.wipe < 0.999 {
+            steps.push(FilmExportStep {
+                frame: f,
+                survey_plate: None,
+                shutter: 0.0,
+                kind: FilmStepKind::CaptureSlot {
+                    slot: FilmGpuSlot::AuxSecondary,
+                    bake_onboard_stock: false,
+                    force_onboard_cam: false,
+                    force_studio_orbit: Some(true),
+                    aov_mode: FilmAovMode::SelectiveClayBeat4,
+                    replay_pass: ReplayPass::Orbit,
+                },
+            });
         }
-        queue.push(FilmQueueItem {
-            frame: f,
-            save_output: true,
-            pass_override: None,
-            cache_slot: if f == 390 {
-                FilmCacheSlot::F390Beauty
-            } else {
-                FilmCacheSlot::None
-            },
-        });
+
+        // Beat 6a: capture aligned ONBOARD shelled Clay (+ Beauty when paint > 0) for dual-plate handover
+        if (1051..=1110).contains(&f) && base_plan.uniforms.rebuild_params.x > 0.0 {
+            steps.push(FilmExportStep {
+                frame: f,
+                survey_plate: None,
+                shutter: 0.0,
+                kind: FilmStepKind::CaptureSlot {
+                    slot: FilmGpuSlot::AuxTertiary,
+                    bake_onboard_stock: false,
+                    force_onboard_cam: false,
+                    force_studio_orbit: Some(false),
+                    aov_mode: FilmAovMode::SelectiveClayBeat4,
+                    replay_pass: ReplayPass::Regular,
+                },
+            });
+            if !clay && base_plan.uniforms.rebuild_params.y > 0.0 {
+                steps.push(FilmExportStep {
+                    frame: f,
+                    survey_plate: None,
+                    shutter: 0.0,
+                    kind: FilmStepKind::CaptureSlot {
+                        slot: FilmGpuSlot::AuxSecondary,
+                        bake_onboard_stock: true,
+                        force_onboard_cam: false,
+                        force_studio_orbit: Some(false),
+                        aov_mode: FilmAovMode::None,
+                        replay_pass: ReplayPass::Regular,
+                    },
+                });
+            }
+        }
+
+        // Beat 6b: capture REAL ReplayPass::Droplets & ReplayPass::Road plates when pulses active
+        if (1111..=1230).contains(&f) && !clay {
+            if base_plan.glass_cyan > 0.001 {
+                steps.push(FilmExportStep {
+                    frame: f,
+                    survey_plate: None,
+                    shutter: 0.0,
+                    kind: FilmStepKind::CaptureSlot {
+                        slot: FilmGpuSlot::AuxTertiary,
+                        bake_onboard_stock: true,
+                        force_onboard_cam: false,
+                        force_studio_orbit: Some(false),
+                        aov_mode: FilmAovMode::None,
+                        replay_pass: ReplayPass::Droplets,
+                    },
+                });
+            }
+            if base_plan.ground_water > 0.001 {
+                steps.push(FilmExportStep {
+                    frame: f,
+                    survey_plate: None,
+                    shutter: 0.0,
+                    kind: FilmStepKind::CaptureSlot {
+                        slot: FilmGpuSlot::AuxSecondary,
+                        bake_onboard_stock: true,
+                        force_onboard_cam: false,
+                        force_studio_orbit: Some(false),
+                        aov_mode: FilmAovMode::None,
+                        replay_pass: ReplayPass::Road,
+                    },
+                });
+            }
+        }
+
+        // Emit temporal shutter subframes for the primary output frame
+        let dual_locked = ((691..=870).contains(&f) && base_plan.wipe > 0.001 && base_plan.wipe < 0.999)
+            || ((1051..=1110).contains(&f) && base_plan.uniforms.rebuild_params.x > 0.0)
+            || ((1111..=1230).contains(&f) && (base_plan.glass_cyan > 0.001 || base_plan.ground_water > 0.001));
+        let n_sub = if dual_locked { 1 } else { shutter_samples };
+        let sh = if base_plan.view.is_studio() {
+            if f <= 480 { 0.0 } else { STUDIO_SHUTTER }
+        } else {
+            ROAD_SHUTTER
+        };
+        let eff_sub = if sh <= 0.0 { 1 } else { n_sub };
+        for s in 0..eff_sub {
+            steps.push(FilmExportStep {
+                frame: f,
+                survey_plate: None,
+                shutter: if eff_sub > 1 { sh } else { 0.0 },
+                kind: FilmStepKind::Subframe {
+                    subframe_idx: s,
+                    total_subframes: eff_sub,
+                    finalize: s + 1 == eff_sub,
+                    save_output: s + 1 == eff_sub,
+                },
+            });
+        }
     }
 
     let is_export = stills || screens || cfg.export_dir.is_some() || cfg.export_mp4.is_some();
-    (queue, clay, is_export, exit_after || is_export)
+    (steps, clay, shutter_samples, crf, is_export, exit_after || is_export)
 }
 
 pub struct FilmPlugin;
 
 impl Plugin for FilmPlugin {
     fn build(&self, app: &mut App) {
-        app.add_plugins(ExtractResourcePlugin::<FilmLiveGpuState>::default())
+        app.add_plugins(ExtractResourcePlugin::<FilmGpuState>::default())
             .add_systems(Startup, setup_film_engine)
             .add_systems(OnEnter(GameMode::Film), on_enter_film_mode)
             .add_systems(OnExit(GameMode::Film), on_exit_film_mode)
@@ -3709,10 +4781,8 @@ impl Plugin for FilmPlugin {
                 Update,
                 (
                     handle_wav_only_exit,
-                    film_live_aov_prefetch,
                     film_sync_interactive_audio,
                     film_step_and_drive_scene,
-                    film_update_title_overlay,
                     film_export_driver,
                 )
                     .chain()
@@ -3725,10 +4795,10 @@ impl Plugin for FilmPlugin {
 
         if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
             render_app
-                .add_systems(RenderStartup, init_film_live_pipelines)
+                .add_systems(RenderStartup, init_film_gpu_pipelines)
                 .add_systems(
                     Core3d,
-                    run_film_live_compositor
+                    run_film_compositor
                         .after(tonemapping)
                         .in_set(Core3dSystems::PostProcess),
                 );
@@ -3743,7 +4813,8 @@ fn setup_film_engine(
     film_cfg: Res<FilmConfig>,
 ) {
     let shader_handle: Handle<Shader> = asset_server.load("shaders/film_compositor.wgsl");
-    let (frame_queue, clay, is_export, exit_when_done) = parse_extra_cli_frames(&film_cfg);
+    let (step_queue, clay, shutter_samples, crf, is_export, exit_when_done) =
+        parse_extra_cli_frames(&film_cfg);
 
     let mut wav_only_exit = false;
     if let Some(wav_path) = &film_cfg.export_wav {
@@ -3767,7 +4838,7 @@ fn setup_film_engine(
             mp4_path,
             film_cfg.width,
             film_cfg.height,
-            15,
+            crf,
             wav_for_mux.as_deref(),
         ) {
             Ok(w) => Some(w),
@@ -3780,11 +4851,11 @@ fn setup_film_engine(
         None
     };
 
-    let export_use_gpu_compositor =
+    let need_offscreen =
         is_export && (film_cfg.export_mp4.is_some() || film_cfg.width > 2560 || film_cfg.height > 1440);
-    let offscreen_target = if export_use_gpu_compositor {
+    let offscreen_target = if need_offscreen {
         info!(
-            "Film 4K/MP4 export: creating offscreen RenderTarget::Image {}x{} + GPU compositor fast path",
+            "Film 4K/MP4 export: creating offscreen RenderTarget::Image {}x{} (shutter_samples={shutter_samples}, crf={crf})",
             film_cfg.width, film_cfg.height
         );
         Some(images.add(make_offscreen_render_target(film_cfg.width, film_cfg.height)))
@@ -3792,23 +4863,17 @@ fn setup_film_engine(
         None
     };
 
-    let first_frame = frame_queue
+    let first_frame = step_queue
         .first()
-        .map(|q| q.frame)
+        .map(|s| s.frame)
         .unwrap_or(film_cfg.start_frame);
     let plan = plan_frame(first_frame, film_cfg.width, film_cfg.height, clay);
+    let title_tex = make_1x1_hdr_image(&mut images);
 
-    let beauty_tex = make_1x1_rgba8_image(&mut images, true, [0, 0, 0, 255]);
-    let normals_tex = make_1x1_rgba8_image(&mut images, true, [0, 0, 0, 255]);
-    let clay_tex = make_1x1_rgba8_image(&mut images, true, [0, 0, 0, 255]);
-    let title_tex = make_1x1_rgba8_image(&mut images, true, [0, 0, 0, 0]);
-
-    commands.insert_resource(FilmLiveGpuState {
-        enabled: false,
+    commands.insert_resource(FilmGpuState {
+        action: FilmGpuAction::None,
         uniforms: plan.uniforms,
-        beauty_tex,
-        normals_tex,
-        clay_tex,
+        cam_near: 0.04,
         title_tex,
     });
 
@@ -3816,28 +4881,27 @@ fn setup_film_engine(
         active_plan: plan,
         compositor_shader: Some(shader_handle),
         clay,
-        frame_queue,
-        queue_index: 0,
+        shutter_samples,
+        crf,
+        step_queue,
+        step_index: 0,
         export_phase: if is_export {
             ExportPhase::WaitPipelines(0)
         } else {
             ExportPhase::Inactive
         },
-        export_use_gpu_compositor,
         offscreen_target,
         offscreen_attached: false,
-        last_export_view: None,
-        last_export_pass: None,
-        last_export_frame: 0,
-        live_aov_phase: LiveAovPhase::Idle,
-        live_has_beauty: false,
-        live_has_normals: false,
-        live_has_clay: false,
+        last_step_view: None,
+        last_step_pass: None,
+        last_step_aov: None,
+        last_step_frame: 0,
+        live_f390_ready: false,
+        live_card_frame: 0,
+        live_aux_frame: 0,
+        live_jobs: Vec::new(),
+        live_saved_playing: true,
         last_title_frame: 0,
-        frozen_f390_linear: None,
-        frozen_f390_normals: None,
-        frozen_f390_clay: None,
-        live_card_linear: None,
         movie_writer,
         audio_tx: if !is_export && !wav_only_exit {
             Some(spawn_film_audio_thread())
@@ -3876,7 +4940,6 @@ fn handle_wav_only_exit(runtime: Res<FilmRuntimeState>, mut exit: MessageWriter<
 }
 
 fn on_enter_film_mode(
-    mut commands: Commands,
     mut film_cfg: ResMut<FilmConfig>,
     mut runtime: ResMut<FilmRuntimeState>,
     settings: Res<Settings>,
@@ -3897,210 +4960,30 @@ fn on_enter_film_mode(
     } else {
         film_cfg.playing = false;
     }
-
-    // Beat 7 interactive title overlay (matches frame_1321.jpg placement; transport HUD owned by src/hud.rs)
-    commands
-        .spawn((
-            FilmTitleRoot,
-            Node {
-                position_type: PositionType::Absolute,
-                width: Val::Percent(100.0),
-                height: Val::Percent(100.0),
-                flex_direction: FlexDirection::Column,
-                align_items: AlignItems::Center,
-                justify_content: JustifyContent::Center,
-                ..default()
-            },
-            BackgroundColor(Color::NONE),
-            Visibility::Hidden,
-        ))
-        .with_children(|parent| {
-            parent.spawn((
-                FilmTitleHeading,
-                Text::new("W E T L I N E"),
-                TextFont {
-                    font_size: bevy::text::FontSize::Px(64.0),
-                    ..default()
-                },
-                TextColor(Color::srgba(0.96, 0.98, 0.96, 0.0)),
-            ));
-            parent.spawn((
-                FilmTitleSub,
-                Text::new("rendered in C++"),
-                TextFont {
-                    font_size: bevy::text::FontSize::Px(18.0),
-                    ..default()
-                },
-                TextColor(Color::srgba(0.78, 0.85, 0.85, 0.0)),
-            ));
-        });
 }
 
 fn on_exit_film_mode(
-    mut commands: Commands,
     mut runtime: ResMut<FilmRuntimeState>,
     mut car_ov: ResMut<CarViewOverride>,
     mut replay_pass: ResMut<ReplayPass>,
-    mut gpu_state: ResMut<FilmLiveGpuState>,
+    mut gpu_state: ResMut<FilmGpuState>,
     mut studio_wire: Option<ResMut<StudioWireframeOverlay>>,
-    title_q: Query<Entity, With<FilmTitleRoot>>,
+    mut film_override: Option<ResMut<FilmRenderOverride>>,
 ) {
     if let Some(tx) = &runtime.audio_tx {
         let _ = tx.send(FilmAudioCmd::Stop);
     }
     runtime.audio_started = false;
-    runtime.live_aov_phase = LiveAovPhase::Idle;
-    gpu_state.enabled = false;
+    runtime.live_jobs.clear();
+    gpu_state.action = FilmGpuAction::None;
     if let Some(sw) = studio_wire.as_deref_mut() {
         sw.override_enabled = None;
     }
+    if let Some(fo) = film_override.as_deref_mut() {
+        *fo = FilmRenderOverride::default();
+    }
     *car_ov = CarViewOverride::default();
     *replay_pass = ReplayPass::Regular;
-    for e in &title_q {
-        commands.entity(e).despawn();
-    }
-}
-
-/// Automatically captures real 3D `F390` Beauty / Normals / Clay AOV plates in interactive
-/// `wetline --film` playback whenever the user reaches or jumps to Beats 2–3 (`391..=690`),
-/// so the live GPU `fs_live_compose` 5-band breakdown card matches `f0442.jpg` 1:1.
-fn film_live_aov_prefetch(
-    mut commands: Commands,
-    readiness: Option<Res<RenderReadiness>>,
-    mut film_cfg: ResMut<FilmConfig>,
-    mut runtime: ResMut<FilmRuntimeState>,
-) {
-    if runtime.export_phase != ExportPhase::Inactive || runtime.clay {
-        return;
-    }
-
-    match runtime.live_aov_phase {
-        LiveAovPhase::Idle => {
-            let f = film_cfg.current_frame;
-            if (391..=690).contains(&f) {
-                let next_slot = if !runtime.live_has_beauty {
-                    Some(FilmCacheSlot::F390Beauty)
-                } else if !runtime.live_has_normals {
-                    Some(FilmCacheSlot::F390Normals)
-                } else if !runtime.live_has_clay {
-                    Some(FilmCacheSlot::F390Clay)
-                } else {
-                    None
-                };
-                if let Some(slot) = next_slot {
-                    let resume_play = film_cfg.playing;
-                    film_cfg.playing = false;
-                    runtime.live_aov_phase = LiveAovPhase::Settle {
-                        slot,
-                        ticks: 4,
-                        resume_play,
-                        return_frame: f,
-                    };
-                }
-            }
-        }
-        LiveAovPhase::Settle {
-            slot,
-            ticks,
-            resume_play,
-            return_frame,
-        } => {
-            if ticks <= 2 {
-                let ready = readiness.as_deref().map(|r| r.is_ready()).unwrap_or(true);
-                if !ready {
-                    return;
-                }
-            }
-            if ticks > 0 {
-                runtime.live_aov_phase = LiveAovPhase::Settle {
-                    slot,
-                    ticks: ticks - 1,
-                    resume_play,
-                    return_frame,
-                };
-            } else {
-                runtime.live_aov_phase = LiveAovPhase::Await {
-                    slot,
-                    resume_play,
-                    return_frame,
-                };
-                commands
-                    .spawn(Screenshot::primary_window())
-                    .observe(on_live_aov_captured);
-            }
-        }
-        LiveAovPhase::Await { .. } => {}
-    }
-}
-
-fn on_live_aov_captured(
-    captured: On<ScreenshotCaptured>,
-    mut images: ResMut<Assets<Image>>,
-    mut film_cfg: ResMut<FilmConfig>,
-    mut runtime: ResMut<FilmRuntimeState>,
-    mut gpu_state: ResMut<FilmLiveGpuState>,
-) {
-    let LiveAovPhase::Await {
-        slot,
-        resume_play,
-        return_frame,
-    } = runtime.live_aov_phase
-    else {
-        return;
-    };
-
-    if let Ok(img) = captured.image.clone().try_into_dynamic() {
-        let rgba = img.to_rgba8();
-        let w = rgba.width();
-        let h = rgba.height();
-        let handle = images.add(make_rgba8_texture_from_raw(rgba.as_raw(), w, h));
-        match slot {
-            FilmCacheSlot::F390Beauty => {
-                gpu_state.beauty_tex = handle;
-                runtime.live_has_beauty = true;
-            }
-            FilmCacheSlot::F390Normals => {
-                gpu_state.normals_tex = handle;
-                runtime.live_has_normals = true;
-            }
-            FilmCacheSlot::F390Clay => {
-                gpu_state.clay_tex = handle;
-                runtime.live_has_clay = true;
-            }
-            _ => {}
-        }
-    } else {
-        // Avoid retrying infinitely if screenshot readback fails on a headless backend
-        match slot {
-            FilmCacheSlot::F390Beauty => runtime.live_has_beauty = true,
-            FilmCacheSlot::F390Normals => runtime.live_has_normals = true,
-            FilmCacheSlot::F390Clay => runtime.live_has_clay = true,
-            _ => {}
-        }
-    }
-
-    let next_slot = if !runtime.live_has_beauty {
-        Some(FilmCacheSlot::F390Beauty)
-    } else if !runtime.live_has_normals {
-        Some(FilmCacheSlot::F390Normals)
-    } else if !runtime.live_has_clay {
-        Some(FilmCacheSlot::F390Clay)
-    } else {
-        None
-    };
-
-    if let Some(ns) = next_slot {
-        runtime.live_aov_phase = LiveAovPhase::Settle {
-            slot: ns,
-            ticks: 5,
-            resume_play,
-            return_frame,
-        };
-    } else {
-        runtime.live_aov_phase = LiveAovPhase::Idle;
-        film_cfg.current_frame = return_frame;
-        film_cfg.playing = resume_play;
-    }
 }
 
 /// Sync the 48kHz rodio soundtrack with `FilmConfig` (controls owned by `src/input.rs`).
@@ -4109,7 +4992,7 @@ fn film_sync_interactive_audio(
     film_cfg: Res<FilmConfig>,
     mut runtime: ResMut<FilmRuntimeState>,
 ) {
-    if runtime.export_phase != ExportPhase::Inactive || runtime.live_aov_phase != LiveAovPhase::Idle {
+    if runtime.export_phase != ExportPhase::Inactive || !runtime.live_jobs.is_empty() {
         return;
     }
 
@@ -4145,6 +5028,144 @@ fn film_sync_interactive_audio(
     runtime.last_audio_frame = frame;
 }
 
+fn queue_live_jobs_for_frame(
+    f: u32,
+    plan: &FilmBeatPlan,
+    clay: bool,
+    runtime: &mut FilmRuntimeState,
+    film_cfg: &mut FilmConfig,
+) {
+    if !runtime.live_jobs.is_empty() {
+        return;
+    }
+    let mut jobs = Vec::new();
+    if (391..=480).contains(&f) && !runtime.live_f390_ready {
+        jobs.push(LiveCaptureJob {
+            frame: 390,
+            slot: FilmGpuSlot::F390Beauty,
+            bake_onboard_stock: !clay,
+            force_onboard_cam: true,
+            force_studio_orbit: Some(false),
+            aov_mode: if clay { FilmAovMode::SelectiveClayBeat4 } else { FilmAovMode::None },
+            replay_pass: ReplayPass::Regular,
+            settle_ticks: 3,
+        });
+        if !clay {
+            for (slot, aov) in [
+                (FilmGpuSlot::F390First, FilmAovMode::FirstBounce),
+                (FilmGpuSlot::F390Albedo, FilmAovMode::Albedo),
+                (FilmGpuSlot::F390Normals, FilmAovMode::FilmNormals),
+                (FilmGpuSlot::F390Clay, FilmAovMode::SelectiveClayBeat4),
+            ] {
+                jobs.push(LiveCaptureJob {
+                    frame: 390,
+                    slot,
+                    bake_onboard_stock: false,
+                    force_onboard_cam: true,
+                    force_studio_orbit: Some(false),
+                    aov_mode: aov,
+                    replay_pass: ReplayPass::Regular,
+                    settle_ticks: 3,
+                });
+            }
+        }
+        runtime.live_f390_ready = true;
+    } else if (481..=690).contains(&f) && runtime.live_card_frame != f {
+        jobs.push(LiveCaptureJob {
+            frame: f - 90,
+            slot: FilmGpuSlot::LiveCard,
+            bake_onboard_stock: !clay,
+            force_onboard_cam: true,
+            force_studio_orbit: Some(false),
+            aov_mode: if clay { FilmAovMode::SelectiveClayBeat4 } else { FilmAovMode::None },
+            replay_pass: ReplayPass::Regular,
+            settle_ticks: 2,
+        });
+        runtime.live_card_frame = f;
+    } else if (691..=870).contains(&f)
+        && !clay
+        && plan.wipe > 0.001
+        && plan.wipe < 0.999
+        && runtime.live_aux_frame != f
+    {
+        jobs.push(LiveCaptureJob {
+            frame: f,
+            slot: FilmGpuSlot::AuxSecondary,
+            bake_onboard_stock: false,
+            force_onboard_cam: false,
+            force_studio_orbit: Some(true),
+            aov_mode: FilmAovMode::SelectiveClayBeat4,
+            replay_pass: ReplayPass::Orbit,
+            settle_ticks: 1,
+        });
+        runtime.live_aux_frame = f;
+    } else if (1051..=1110).contains(&f)
+        && plan.uniforms.rebuild_params.x > 0.0
+        && runtime.live_aux_frame != f
+    {
+        jobs.push(LiveCaptureJob {
+            frame: f,
+            slot: FilmGpuSlot::AuxTertiary,
+            bake_onboard_stock: false,
+            force_onboard_cam: false,
+            force_studio_orbit: Some(false),
+            aov_mode: FilmAovMode::SelectiveClayBeat4,
+            replay_pass: ReplayPass::Regular,
+            settle_ticks: 2,
+        });
+        if !clay && plan.uniforms.rebuild_params.y > 0.0 {
+            jobs.push(LiveCaptureJob {
+                frame: f,
+                slot: FilmGpuSlot::AuxSecondary,
+                bake_onboard_stock: true,
+                force_onboard_cam: false,
+                force_studio_orbit: Some(false),
+                aov_mode: FilmAovMode::None,
+                replay_pass: ReplayPass::Regular,
+                settle_ticks: 2,
+            });
+        }
+        runtime.live_aux_frame = f;
+    } else if (1111..=1230).contains(&f)
+        && !clay
+        && (plan.glass_cyan > 0.001 || plan.ground_water > 0.001)
+        && runtime.live_aux_frame != f
+    {
+        if plan.glass_cyan > 0.001 {
+            jobs.push(LiveCaptureJob {
+                frame: f,
+                slot: FilmGpuSlot::AuxTertiary,
+                bake_onboard_stock: true,
+                force_onboard_cam: false,
+                force_studio_orbit: Some(false),
+                aov_mode: FilmAovMode::None,
+                replay_pass: ReplayPass::Droplets,
+                settle_ticks: 1,
+            });
+        }
+        if plan.ground_water > 0.001 {
+            jobs.push(LiveCaptureJob {
+                frame: f,
+                slot: FilmGpuSlot::AuxSecondary,
+                bake_onboard_stock: true,
+                force_onboard_cam: false,
+                force_studio_orbit: Some(false),
+                aov_mode: FilmAovMode::None,
+                replay_pass: ReplayPass::Road,
+                settle_ticks: 1,
+            });
+        }
+        runtime.live_aux_frame = f;
+    }
+
+    if !jobs.is_empty() {
+        runtime.live_saved_playing = film_cfg.playing;
+        film_cfg.playing = false;
+        runtime.live_jobs = jobs;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn film_step_and_drive_scene(
     mut commands: Commands,
     mut film_cfg: ResMut<FilmConfig>,
@@ -4153,46 +5174,15 @@ fn film_step_and_drive_scene(
     mut car_ov: ResMut<CarViewOverride>,
     mut camera_view: ResMut<CameraView>,
     mut replay_pass: ResMut<ReplayPass>,
-    mut gpu_state: ResMut<FilmLiveGpuState>,
+    mut gpu_state: ResMut<FilmGpuState>,
     mut studio_wire: Option<ResMut<StudioWireframeOverlay>>,
+    mut film_override: Option<ResMut<FilmRenderOverride>>,
     mut images: ResMut<Assets<Image>>,
     windows: Query<&Window>,
     mut main_cam_q: Query<(Entity, &mut Transform, &mut Projection, &mut Camera), With<MainCamera>>,
 ) {
-    let (frame, pass_override, cache_slot, save_output, capturing_live_aov) =
-        if runtime.export_phase != ExportPhase::Inactive {
-            let (f, ov, slot, save) = runtime
-                .frame_queue
-                .get(runtime.queue_index)
-                .map(|q| (q.frame, q.pass_override, q.cache_slot, q.save_output))
-                .unwrap_or((1, None, FilmCacheSlot::None, true));
-            (f, ov, slot, save, false)
-        } else {
-            match runtime.live_aov_phase {
-                LiveAovPhase::Settle { slot, .. } | LiveAovPhase::Await { slot, .. } => {
-                    let ov = match slot {
-                        FilmCacheSlot::F390Beauty => Some(ReplayPass::Regular),
-                        FilmCacheSlot::F390Normals => Some(ReplayPass::Normals),
-                        FilmCacheSlot::F390Clay => Some(ReplayPass::Clay),
-                        _ => Some(ReplayPass::Regular),
-                    };
-                    (390, ov, slot, false, true)
-                }
-                LiveAovPhase::Idle => (
-                    film_cfg.current_frame.clamp(1, FILM_TOTAL_FRAMES),
-                    None,
-                    FilmCacheSlot::None,
-                    true,
-                    false,
-                ),
-            }
-        };
-
-    if !capturing_live_aov {
-        film_cfg.current_frame = frame;
-    }
-
-    let (eff_w, eff_h) = if runtime.export_phase == ExportPhase::Inactive {
+    let is_export = runtime.export_phase != ExportPhase::Inactive;
+    let (eff_w, eff_h) = if !is_export {
         windows
             .single()
             .map(|w| (w.physical_width().max(1), w.physical_height().max(1)))
@@ -4201,76 +5191,223 @@ fn film_step_and_drive_scene(
         (film_cfg.width, film_cfg.height)
     };
 
-    let mut plan = plan_frame(frame, eff_w, eff_h, runtime.clay);
-    // For Beat 3 silent LiveCard captures (f - 90), always render the true onboard road camera!
-    if cache_slot == FilmCacheSlot::LiveCard && !save_output {
-        plan.view = FilmView::Onboard;
-        plan.camera = cam_aboard(plan.time);
-        plan.car_time = plan.time;
-        plan.replay_pass = ReplayPass::Regular;
-        plan.uniforms.film_meta.x = 0;
-        plan.uniforms.grade.x = 1.0;
-    }
-    if let Some(ov_pass) = pass_override {
-        plan.replay_pass = ov_pass;
-    }
+    // Determine active plan, studio override, AOV mode, and GPU action
+    let (mut plan, force_studio_orbit, gpu_action, is_capture_pass) = if is_export {
+        let step = runtime.step_queue.get(runtime.step_index).copied();
+        if let Some(step) = step {
+            let mut p = if let Some(sp) = step.survey_plate {
+                plan_survey_frame(sp, eff_w, eff_h, runtime.clay)
+            } else if let FilmStepKind::Subframe {
+                subframe_idx,
+                total_subframes,
+                ..
+            } = step.kind
+            {
+                let base_t = seconds(step.frame);
+                let dt_off = if total_subframes > 1 && step.shutter > 0.0 {
+                    ((subframe_idx as f32 + 0.5) / (total_subframes as f32) - 0.5) * step.shutter
+                } else {
+                    0.0
+                };
+                plan_frame_at_time(step.frame, (base_t + dt_off).max(0.0), eff_w, eff_h, runtime.clay)
+            } else {
+                plan_frame(step.frame, eff_w, eff_h, runtime.clay)
+            };
+
+            let mut studio_ov = None;
+            let mut capture_pass = false;
+            match step.kind {
+                FilmStepKind::CaptureSlot {
+                    force_onboard_cam,
+                    force_studio_orbit,
+                    aov_mode,
+                    replay_pass: rp,
+                    ..
+                } => {
+                    capture_pass = true;
+                    if force_onboard_cam {
+                        p.view = FilmView::Onboard;
+                        p.camera = cam_aboard(p.time);
+                        p.car_time = p.time;
+                        p.uniforms.film_meta.x = 0;
+                        p.uniforms.grade.x = 1.0;
+                    }
+                    p.aov_mode = aov_mode;
+                    p.replay_pass = rp;
+                    studio_ov = force_studio_orbit;
+                }
+                FilmStepKind::Subframe { .. } => {}
+            }
+
+            let action = if runtime.export_phase == ExportPhase::ExecuteGpuStep {
+                match step.kind {
+                    FilmStepKind::CaptureSlot {
+                        slot,
+                        bake_onboard_stock,
+                        ..
+                    } => FilmGpuAction::CaptureSlot {
+                        slot,
+                        bake_onboard_stock,
+                        present_last_finished: false,
+                    },
+                    FilmStepKind::Subframe {
+                        subframe_idx,
+                        total_subframes,
+                        finalize,
+                        ..
+                    } => FilmGpuAction::Compose {
+                        subframe_idx,
+                        total_subframes,
+                        finalize,
+                        use_live_card: (481..=690).contains(&p.frame),
+                        save_last_finished: false,
+                    },
+                }
+            } else {
+                FilmGpuAction::None
+            };
+            film_cfg.current_frame = p.frame;
+            (p, studio_ov, action, capture_pass)
+        } else {
+            (
+                runtime.active_plan,
+                None,
+                FilmGpuAction::None,
+                false,
+            )
+        }
+    } else {
+        // Live interactive playback
+        let f = film_cfg.current_frame.clamp(1, FILM_TOTAL_FRAMES);
+        let clay = runtime.clay;
+        let main_plan = plan_frame(f, eff_w, eff_h, clay);
+        queue_live_jobs_for_frame(f, &main_plan, clay, &mut runtime, &mut film_cfg);
+
+        if let Some(job) = runtime.live_jobs.first_mut() {
+            let mut p = plan_frame(job.frame, eff_w, eff_h, clay);
+            if job.force_onboard_cam {
+                p.view = FilmView::Onboard;
+                p.camera = cam_aboard(p.time);
+                p.car_time = p.time;
+                p.uniforms.film_meta.x = 0;
+                p.uniforms.grade.x = 1.0;
+            }
+            p.aov_mode = job.aov_mode;
+            p.replay_pass = job.replay_pass;
+            let studio_ov = job.force_studio_orbit;
+            let slot = job.slot;
+            let bake = job.bake_onboard_stock;
+            let action = if job.settle_ticks > 0 {
+                job.settle_ticks -= 1;
+                FilmGpuAction::CaptureSlot {
+                    slot,
+                    bake_onboard_stock: bake,
+                    present_last_finished: true,
+                }
+            } else {
+                runtime.live_jobs.remove(0);
+                if runtime.live_jobs.is_empty() {
+                    film_cfg.playing = runtime.live_saved_playing;
+                }
+                FilmGpuAction::CaptureSlot {
+                    slot,
+                    bake_onboard_stock: bake,
+                    present_last_finished: true,
+                }
+            };
+            (p, studio_ov, action, true)
+        } else {
+            let action = FilmGpuAction::Compose {
+                subframe_idx: 0,
+                total_subframes: 1,
+                finalize: true,
+                use_live_card: (481..=690).contains(&f),
+                save_last_finished: true,
+            };
+            (main_plan, None, action, false)
+        }
+    };
+
+    plan.uniforms.res_time_exp.w = plan.exposure;
     runtime.active_plan = plan;
 
-    // Enable GPU compositor during interactive live playback AND during fast 4K/MP4 GPU export output frames
-    // (keep disabled during silent raw AOV captures and legacy 720p CPU export).
-    let use_gpu_this_frame = (runtime.export_phase == ExportPhase::Inactive && !capturing_live_aov)
-        || (runtime.export_use_gpu_compositor && save_output);
-    gpu_state.enabled = use_gpu_this_frame;
-    if use_gpu_this_frame {
-        let mut live_u = plan.uniforms;
-        if plan.replay_pass == ReplayPass::Clay {
-            live_u.film_meta.z |= 16u32; // base frame already rendered as ReplayPass::Clay
-        }
-        gpu_state.uniforms = live_u;
-
-        // Re-rasterize exact Keel single-stroke Beat 7 title card for GPU overlay
-        if plan.frame > 1230 && !runtime.clay && plan.title_dim > 0.0 && runtime.last_title_frame != plan.frame {
-            runtime.last_title_frame = plan.frame;
-            let (tw, th) = if eff_w >= 2560 { (1920usize, 1080usize) } else { (960usize, 540usize) };
-            let rgba = render_title_overlay_rgba8(tw, th, plan.time);
-            gpu_state.title_tex = images.add(make_rgba8_texture_from_raw(&rgba, tw as u32, th as u32));
-        }
+    // Rasterize exact HDR Rgba16Float Keel title card for Beat 7 (blooms naturally through Diffusion!)
+    if !is_capture_pass
+        && plan.frame > 1230
+        && !runtime.clay
+        && plan.title_dim > 0.0
+        && runtime.last_title_frame != plan.frame
+    {
+        runtime.last_title_frame = plan.frame;
+        let (tw, th) = if eff_w >= 2560 {
+            (1920usize, 1080usize)
+        } else {
+            (1280usize, 720usize)
+        };
+        gpu_state.title_tex = images.add(render_title_overlay_rgba16f(tw, th, plan.time));
     }
 
-    // Modulate studio wireframe overlay for Beats 2-3 (subtle muted grey triangles matching f0442.jpg)
+    let cam_near = if plan.view == FilmView::Macro { 0.015 } else { 0.04 };
+    gpu_state.action = gpu_action;
+    gpu_state.uniforms = plan.uniforms;
+    gpu_state.cam_near = cam_near;
+
+    // Drive @render-shaders's FilmRenderOverride (true linear HDR pass-through + real AOV modes + MotionBlur!)
+    if let Some(fo) = film_override.as_deref_mut() {
+        fo.aov_mode = plan.aov_mode;
+        fo.bypass_wet_optics_tonemap = true;
+        fo.hide_windscreen_and_wiper = plan.view != FilmView::Onboard;
+        fo.hide_rain_volume = !plan.view.is_road();
+        fo.live_motion_blur_shutter = if !is_export && !is_capture_pass {
+            if plan.view.is_studio() {
+                if plan.frame <= 480 { 0.0 } else { STUDIO_SHUTTER }
+            } else {
+                ROAD_SHUTTER
+            }
+        } else {
+            0.0
+        };
+    }
+
+    // Studio wireframe overlay for Beats 2-3 (matching f0442.jpg seat/cage/dash triangles)
     if let Some(sw) = studio_wire.as_deref_mut() {
-        if !runtime.clay && !capturing_live_aov && save_output && (391..=690).contains(&plan.frame) {
+        if !runtime.clay && !is_capture_pass && (391..=690).contains(&plan.frame) {
             let reveal = plan.uniforms.card_params.w;
             sw.override_enabled = Some(true);
-            sw.color = Vec4::new(0.32, 0.37, 0.40, 0.11 + 0.09 * reveal);
+            sw.color = Vec4::new(0.28, 0.36, 0.40, 0.14 + 0.14 * reveal);
         } else {
             sw.override_enabled = Some(false);
         }
     }
 
     // Drive shared CarState, CarViewOverride, CameraView, and ReplayPass
-    *car_state = film_drive_to_car_state(plan.car_time, plan.frame, plan.view);
+    *car_state = film_drive_to_car_state(plan.car_time, plan.rig_time, plan.view);
     *camera_view = CameraView::Onboard;
     *replay_pass = plan.replay_pass;
 
     *car_ov = match plan.view {
         FilmView::Chassis => CarViewOverride {
-            force_studio_orbit: Some(true),
+            force_studio_orbit: force_studio_orbit.or(Some(true)),
             force_exterior: Some(false),
-            platen_travel: Some(StudioRigState::at_frame(plan.frame).travel),
+            platen_travel: Some(StudioRigState::at_rig_time(plan.rig_time).travel),
         },
         FilmView::Rig | FilmView::Macro => CarViewOverride {
-            force_studio_orbit: Some(true),
+            force_studio_orbit: force_studio_orbit.or(Some(true)),
             force_exterior: Some(false),
             platen_travel: Some(0.0),
         },
-        FilmView::Onboard | FilmView::Rebuild | FilmView::Forest | FilmView::WetTest => {
-            CarViewOverride {
-                force_studio_orbit: Some(false),
-                force_exterior: Some(false),
-                platen_travel: None,
-            }
-        }
+        FilmView::Rebuild => CarViewOverride {
+            // Rebuild stays on the Kestrel Forest road at body_pos (never teleporting the car
+            // to Vec3::ZERO or hiding ForestRoot/PavementRoot on frame_1081!).
+            force_studio_orbit: force_studio_orbit.or(Some(false)),
+            force_exterior: Some(false),
+            platen_travel: None,
+        },
+        FilmView::Onboard | FilmView::Forest | FilmView::WetTest => CarViewOverride {
+            force_studio_orbit: force_studio_orbit.or(Some(false)),
+            force_exterior: Some(false),
+            platen_travel: None,
+        },
     };
 
     // Drive ONLY MainCamera (never PavementMirrorCamera!) and clear any title viewOffset
@@ -4301,22 +5438,49 @@ fn film_step_and_drive_scene(
         camera.sub_camera_view = None;
         if let Projection::Perspective(ref mut persp) = *proj {
             persp.fov = plan.camera.vfov.to_radians();
-            persp.near = if plan.view == FilmView::Macro { 0.015 } else { 0.04 };
+            persp.near = cam_near;
             persp.far = if plan.view.is_studio() { 60.0 } else { 240.0 };
         }
     }
 }
 
-fn film_update_title_overlay(
-    gpu_state: Res<FilmLiveGpuState>,
-    mut title_root_q: Query<&mut Visibility, With<FilmTitleRoot>>,
-) {
-    // When the real-time GPU compositor (`fs_live_compose`) is active (and during offline export),
-    // exact Keel single-stroke typography renders directly into the frame. Keep the plain Bevy UI
-    // fallback text hidden to prevent double text.
-    let _ = gpu_state.enabled;
-    for mut vis in &mut title_root_q {
-        *vis = Visibility::Hidden;
+fn next_step_settle_ticks(runtime: &FilmRuntimeState) -> u32 {
+    let Some(next) = runtime.step_queue.get(runtime.step_index) else {
+        return 1;
+    };
+    let mut next_plan = if let Some(sp) = next.survey_plate {
+        plan_survey_frame(sp, 1280, 720, runtime.clay)
+    } else {
+        plan_frame(next.frame, 1280, 720, runtime.clay)
+    };
+    match next.kind {
+        FilmStepKind::CaptureSlot {
+            force_onboard_cam,
+            aov_mode,
+            replay_pass,
+            ..
+        } => {
+            if force_onboard_cam {
+                next_plan.view = FilmView::Onboard;
+            }
+            next_plan.aov_mode = aov_mode;
+            next_plan.replay_pass = replay_pass;
+        }
+        FilmStepKind::Subframe { subframe_idx, .. } if subframe_idx > 0 => {
+            // Subsequent temporal shutter subframes share exact view/pass/AOV: 1 settle tick is plenty
+            return 1;
+        }
+        FilmStepKind::Subframe { .. } => {}
+    }
+
+    let same_view = runtime.last_step_view == Some(next_plan.view);
+    let same_pass = runtime.last_step_pass == Some(next_plan.replay_pass);
+    let same_aov = runtime.last_step_aov == Some(next_plan.aov_mode);
+    let close_frame = next.frame.abs_diff(runtime.last_step_frame) <= 2;
+    if same_view && same_pass && same_aov && close_frame {
+        1
+    } else {
+        5
     }
 }
 
@@ -4334,7 +5498,7 @@ fn film_export_driver(
                 if !ready {
                     warn!("Film export pipeline readiness timed out after {waited} frames; proceeding");
                 }
-                runtime.export_phase = ExportPhase::Warmup(8);
+                runtime.export_phase = ExportPhase::Warmup(6);
             } else {
                 if waited % 120 == 0
                     && let Some(r) = readiness.as_deref()
@@ -4352,24 +5516,43 @@ fn film_export_driver(
         ExportPhase::Warmup(n) => {
             if n > 0 {
                 runtime.export_phase = ExportPhase::Warmup(n - 1);
-            } else if runtime.frame_queue.is_empty() {
+            } else if runtime.step_queue.is_empty() {
                 runtime.export_phase = ExportPhase::Finished;
             } else {
-                runtime.export_phase = ExportPhase::SettleFrame(6);
+                runtime.export_phase = ExportPhase::SettleStep(5);
             }
         }
-        ExportPhase::SettleFrame(n) => {
-            // Wait at least 2 frames after switching pose/pass before trusting readiness.is_ready(),
-            // so newly triggered inspection/forest pipelines finish compiling before capture.
-            if n <= 4 {
+        ExportPhase::SettleStep(n) => {
+            if n <= 3 {
                 let ready = readiness.as_deref().map(|r| r.is_ready()).unwrap_or(true);
                 if !ready {
                     return;
                 }
             }
             if n > 0 {
-                runtime.export_phase = ExportPhase::SettleFrame(n - 1);
+                runtime.export_phase = ExportPhase::SettleStep(n - 1);
             } else {
+                runtime.export_phase = ExportPhase::ExecuteGpuStep;
+            }
+        }
+        ExportPhase::ExecuteGpuStep => {
+            let plan = runtime.active_plan;
+            runtime.last_step_view = Some(plan.view);
+            runtime.last_step_pass = Some(plan.replay_pass);
+            runtime.last_step_aov = Some(plan.aov_mode);
+            runtime.last_step_frame = plan.frame;
+
+            let step = runtime.step_queue.get(runtime.step_index).copied();
+            let needs_screenshot = matches!(
+                step.map(|s| s.kind),
+                Some(FilmStepKind::Subframe {
+                    finalize: true,
+                    save_output: true,
+                    ..
+                })
+            );
+
+            if needs_screenshot {
                 runtime.export_phase = ExportPhase::AwaitScreenshot;
                 let screenshot = match &runtime.offscreen_target {
                     Some(target) => Screenshot::image(target.clone()),
@@ -4378,6 +5561,15 @@ fn film_export_driver(
                 commands
                     .spawn(screenshot)
                     .observe(on_film_frame_captured);
+            } else {
+                // Pure GPU slot capture or intermediate shutter accumulation subframe — zero Screenshot!
+                runtime.step_index += 1;
+                if runtime.step_index < runtime.step_queue.len() {
+                    let ticks = next_step_settle_ticks(&runtime);
+                    runtime.export_phase = ExportPhase::SettleStep(ticks);
+                } else {
+                    runtime.export_phase = ExportPhase::Finished;
+                }
             }
         }
         ExportPhase::AwaitScreenshot => {}
@@ -4388,37 +5580,25 @@ fn film_export_driver(
                 error!("Failed finalizing film MP4: {e}");
             }
             if runtime.exit_when_done {
-                let saved_count = runtime.frame_queue.iter().filter(|q| q.save_output).count();
+                let saved_count = runtime
+                    .step_queue
+                    .iter()
+                    .filter(|s| {
+                        matches!(
+                            s.kind,
+                            FilmStepKind::Subframe {
+                                finalize: true,
+                                save_output: true,
+                                ..
+                            }
+                        )
+                    })
+                    .count();
                 info!("COMPLETE film export frames={saved_count}");
                 exit.write(AppExit::Success);
             }
             runtime.export_phase = ExportPhase::Inactive;
         }
-    }
-}
-
-fn next_settle_ticks(runtime: &FilmRuntimeState, prev_plan: FilmBeatPlan) -> u32 {
-    if !runtime.export_use_gpu_compositor {
-        return 6;
-    }
-    let Some(next_item) = runtime.frame_queue.get(runtime.queue_index) else {
-        return 1;
-    };
-    let mut next_plan = plan_frame(next_item.frame, 1920, 1080, runtime.clay);
-    if next_item.cache_slot == FilmCacheSlot::LiveCard && !next_item.save_output {
-        next_plan.view = FilmView::Onboard;
-        next_plan.replay_pass = ReplayPass::Regular;
-    }
-    if let Some(ov) = next_item.pass_override {
-        next_plan.replay_pass = ov;
-    }
-    let same_view = runtime.last_export_view == Some(next_plan.view);
-    let same_pass = runtime.last_export_pass == Some(next_plan.replay_pass);
-    let close_frame = next_item.frame.abs_diff(runtime.last_export_frame) <= 2;
-    if same_view && same_pass && close_frame && prev_plan.replay_pass == next_plan.replay_pass {
-        1
-    } else {
-        5
     }
 }
 
@@ -4436,27 +5616,11 @@ fn rgba8_to_rgb24_fast(raw: &[u8]) -> Vec<u8> {
 fn on_film_frame_captured(
     captured: On<ScreenshotCaptured>,
     film_cfg: Res<FilmConfig>,
-    mut images: ResMut<Assets<Image>>,
-    mut gpu_state: ResMut<FilmLiveGpuState>,
     mut runtime: ResMut<FilmRuntimeState>,
 ) {
     let plan = runtime.active_plan;
-    let item = runtime
-        .frame_queue
-        .get(runtime.queue_index)
-        .copied()
-        .unwrap_or(FilmQueueItem {
-            frame: plan.frame,
-            save_output: true,
-            pass_override: None,
-            cache_slot: FilmCacheSlot::None,
-        });
+    let step = runtime.step_queue.get(runtime.step_index).copied();
 
-    runtime.last_export_view = Some(plan.view);
-    runtime.last_export_pass = Some(plan.replay_pass);
-    runtime.last_export_frame = plan.frame;
-
-    // Fast path: direct RGBA8 slice readback avoids cloning 33MB 4K frames when format is Rgba8Unorm(Srgb)
     let owned_rgba;
     let (w, h, raw): (usize, usize, &[u8]) =
         if matches!(
@@ -4472,13 +5636,13 @@ fn on_film_frame_captured(
                 Ok(img) => img.to_rgba8(),
                 Err(e) => {
                     error!("Film screenshot conversion failed on F{:04}: {e:?}", plan.frame);
-                    runtime.queue_index += 1;
-                    let ticks = next_settle_ticks(&runtime, plan);
-                    runtime.export_phase = if runtime.queue_index < runtime.frame_queue.len() {
-                        ExportPhase::SettleFrame(ticks)
+                    runtime.step_index += 1;
+                    if runtime.step_index < runtime.step_queue.len() {
+                        let ticks = next_step_settle_ticks(&runtime);
+                        runtime.export_phase = ExportPhase::SettleStep(ticks);
                     } else {
-                        ExportPhase::Finished
-                    };
+                        runtime.export_phase = ExportPhase::Finished;
+                    }
                     return;
                 }
             };
@@ -4488,117 +5652,49 @@ fn on_film_frame_captured(
             (w, h, &owned_rgba)
         };
 
-    if runtime.export_use_gpu_compositor {
-        if item.cache_slot != FilmCacheSlot::None {
-            let handle = images.add(make_rgba8_texture_from_raw(raw, w as u32, h as u32));
-            match item.cache_slot {
-                FilmCacheSlot::F390Beauty | FilmCacheSlot::LiveCard => gpu_state.beauty_tex = handle,
-                FilmCacheSlot::F390Normals => gpu_state.normals_tex = handle,
-                FilmCacheSlot::F390Clay => gpu_state.clay_tex = handle,
-                FilmCacheSlot::None => {}
-            }
-        }
+    let rgb24 = rgba8_to_rgb24_fast(raw);
 
-        if item.save_output {
-            let rgb24 = rgba8_to_rgb24_fast(raw);
-            if let Some(dir) = &film_cfg.export_dir {
-                let out_path = dir.join(format!("{:04}.png", plan.frame));
-                if let Err(e) = write_rgb24_png_atomic(&out_path, w as u32, h as u32, &rgb24) {
-                    error!("Failed writing {}: {e}", out_path.display());
-                } else {
-                    info!(
-                        "FRAME {:04} beat={} {}x{} -> {}",
-                        plan.frame,
-                        plan.beat,
-                        w,
-                        h,
-                        out_path.display()
-                    );
-                }
-            }
-            if let Some(writer) = runtime.movie_writer.as_mut()
-                && let Err(e) = writer.feed(&rgb24)
-            {
-                error!("Failed feeding frame {:04} to ffmpeg: {e}", plan.frame);
-            }
-            if plan.frame == 1 || plan.frame % 50 == 0 || plan.frame == FILM_TOTAL_FRAMES {
-                info!(
-                    "PROGRESS frame={}/{} beat={} {}x{}",
-                    plan.frame, FILM_TOTAL_FRAMES, plan.beat, w, h
-                );
-            }
-        }
-    } else {
-        if item.cache_slot != FilmCacheSlot::None {
-            let lin: Vec<Vec3> = raw
-                .chunks_exact(4)
-                .map(|px| {
-                    Vec3::new(
-                        srgb_u8_to_linear(px[0]),
-                        srgb_u8_to_linear(px[1]),
-                        srgb_u8_to_linear(px[2]),
-                    )
-                })
-                .collect();
-            match item.cache_slot {
-                FilmCacheSlot::F390Beauty => runtime.frozen_f390_linear = Some(lin),
-                FilmCacheSlot::F390Normals => runtime.frozen_f390_normals = Some(lin),
-                FilmCacheSlot::F390Clay => runtime.frozen_f390_clay = Some(lin),
-                FilmCacheSlot::LiveCard => runtime.live_card_linear = Some(lin),
-                FilmCacheSlot::None => {}
-            }
-        }
-
-        if item.save_output {
-            let card_source = if (481..=690).contains(&plan.frame) {
-                runtime
-                    .live_card_linear
-                    .as_deref()
-                    .or(runtime.frozen_f390_linear.as_deref())
-            } else {
-                runtime.frozen_f390_linear.as_deref()
-            };
-
-            let rgb24 = process_captured_frame_to_rgb24(
-                raw,
+    if let Some(dir) = &film_cfg.export_dir {
+        let filename = if let Some(sp) = step.and_then(|s| s.survey_plate) {
+            format!("survey_{sp:03}.png")
+        } else {
+            format!("{:04}.png", plan.frame)
+        };
+        let out_path = dir.join(filename);
+        if let Err(e) = write_rgb24_png_atomic(&out_path, w as u32, h as u32, &rgb24) {
+            error!("Failed writing {}: {e}", out_path.display());
+        } else {
+            info!(
+                "FRAME {:04} beat={} {}x{} -> {}",
+                plan.frame,
+                plan.beat,
                 w,
                 h,
-                &plan,
-                card_source,
-                runtime.frozen_f390_normals.as_deref(),
-                runtime.frozen_f390_clay.as_deref(),
-                runtime.clay,
+                out_path.display()
             );
-
-            if let Some(dir) = &film_cfg.export_dir {
-                let out_path = dir.join(format!("{:04}.png", plan.frame));
-                if let Err(e) = write_rgb24_png_atomic(&out_path, w as u32, h as u32, &rgb24) {
-                    error!("Failed writing {}: {e}", out_path.display());
-                } else {
-                    info!(
-                        "FRAME {:04} beat={} -> {}",
-                        plan.frame,
-                        plan.beat,
-                        out_path.display()
-                    );
-                }
-            }
-
-            if let Some(writer) = runtime.movie_writer.as_mut()
-                && let Err(e) = writer.feed(&rgb24)
-            {
-                error!("Failed feeding frame {:04} to ffmpeg: {e}", plan.frame);
-            }
         }
     }
 
-    runtime.queue_index += 1;
-    let ticks = next_settle_ticks(&runtime, plan);
-    runtime.export_phase = if runtime.queue_index < runtime.frame_queue.len() {
-        ExportPhase::SettleFrame(ticks)
+    if let Some(writer) = runtime.movie_writer.as_mut()
+        && let Err(e) = writer.feed(&rgb24)
+    {
+        error!("Failed feeding frame {:04} to ffmpeg: {e}", plan.frame);
+    }
+
+    if plan.frame == 1 || plan.frame % 50 == 0 || plan.frame == FILM_TOTAL_FRAMES {
+        info!(
+            "PROGRESS frame={}/{} beat={} {}x{}",
+            plan.frame, FILM_TOTAL_FRAMES, plan.beat, w, h
+        );
+    }
+
+    runtime.step_index += 1;
+    if runtime.step_index < runtime.step_queue.len() {
+        let ticks = next_step_settle_ticks(&runtime);
+        runtime.export_phase = ExportPhase::SettleStep(ticks);
     } else {
-        ExportPhase::Finished
-    };
+        runtime.export_phase = ExportPhase::Finished;
+    }
 }
 
 // ============================================================================
@@ -4725,9 +5821,16 @@ mod tests {
 
     #[test]
     fn test_keel_title_and_emulsion_monotonic() {
+        for ch in "WETLINErendered in Rust".chars().filter(|c| !c.is_whitespace()) {
+            let mut seg_count = 0usize;
+            glyph_strokes(ch, |_, _, _, _| seg_count += 1);
+            assert!(seg_count > 0, "Keel glyph '{ch}' must have stroke segments");
+        }
         let rgba = render_title_overlay_rgba8(320, 180, 44.0);
         let lit_pixels = rgba.chunks_exact(4).filter(|px| px[3] > 20).count();
         assert!(lit_pixels > 50, "expected Keel strokes to light pixels, got {lit_pixels}");
+        let hdr = render_title_overlay_rgba16f(320, 180, 44.0);
+        assert_eq!(hdr.texture_descriptor.format, TextureFormat::Rgba16Float);
 
         let lut = EmulsionLut::global();
         let mut prev = -1.0_f32;
@@ -4748,5 +5851,25 @@ mod tests {
             peak = peak.max(s.abs());
         }
         assert!(peak > 0.05 && peak <= 0.90, "unexpected audio peak: {peak}");
+    }
+
+    #[test]
+    fn test_survey_plates_297() {
+        assert_eq!(SURVEY_PLATES.len(), 297);
+        let p1 = plan_survey_frame(1, 1920, 1080, false);
+        assert_eq!(p1.view, FilmView::Forest);
+        assert!((p1.exposure - 1.0).abs() < 1e-5);
+        // Plate 35 gets 2.15x material exposure boost
+        let p35 = plan_survey_frame(35, 1920, 1080, false);
+        assert!((p35.exposure - 2.15).abs() < 1e-5);
+        // Plate 170 is a 128x exposure bracket of plate 138
+        let p170 = plan_survey_frame(170, 1920, 1080, false);
+        assert_eq!(p170.frame, 138);
+        assert!((p170.exposure - 128.0).abs() < 1e-4);
+        // Plate 153 is instantaneous CHASSIS at F891
+        let p153 = plan_survey_frame(153, 1920, 1080, false);
+        assert_eq!(p153.view, FilmView::Chassis);
+        assert!(p153.instantaneous);
+        assert_eq!(p153.frame, 891);
     }
 }

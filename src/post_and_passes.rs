@@ -10,7 +10,11 @@ use std::sync::Arc;
 
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::visibility::{NoFrustumCulling, RenderLayers};
-use bevy::camera::{CameraProjection, CameraUpdateSystems, ClearColorConfig, Hdr, SubCameraView};
+use bevy::camera::{
+    Camera3dDepthTextureUsage, CameraProjection, CameraUpdateSystems, ClearColorConfig, Hdr,
+    SubCameraView,
+};
+use bevy::core_pipeline::prepass::{DepthPrepass, ViewPrepassTextures};
 use bevy::core_pipeline::schedule::{Core3d, Core3dSystems};
 use bevy::core_pipeline::tonemapping::{tonemapping, DebandDither, Tonemapping};
 use bevy::image::{ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor};
@@ -21,12 +25,17 @@ use bevy::pbr::{
     Material, MaterialPipeline, MaterialPipelineKey, MaterialPlugin, ScreenSpaceTransmission,
     ScreenSpaceTransmissionQuality,
 };
+use bevy::post_process::motion_blur::{motion_blur, MotionBlur};
 use bevy::prelude::*;
 use bevy::render::extract_component::{
     ComponentUniforms, DynamicUniformIndex, ExtractComponent, ExtractComponentPlugin,
     UniformComponentPlugin,
 };
-use bevy::render::render_resource::binding_types::{sampler, texture_2d, uniform_buffer};
+use bevy::render::extract_resource::{ExtractResource, ExtractResourcePlugin};
+use bevy::render::render_asset::RenderAssets;
+use bevy::render::render_resource::binding_types::{
+    sampler, texture_2d, texture_2d_multisampled, uniform_buffer,
+};
 use bevy::render::render_resource::{
     AddressMode, AsBindGroup, BindGroupEntries, BindGroupLayoutDescriptor,
     BindGroupLayoutEntries, CachedPipelineState, CachedRenderPipelineId, ColorTargetState,
@@ -35,11 +44,11 @@ use bevy::render::render_resource::{
     RenderPassDescriptor, RenderPipelineDescriptor, Sampler, SamplerBindingType, SamplerDescriptor,
     ShaderStages, ShaderType, SpecializedMeshPipelineError, StoreOp, TextureDescriptor,
     TextureDimension, TextureFormat, TextureSampleType, TextureUsages, TextureViewDescriptor,
-    TextureViewDimension, VertexFormat, VertexState,
+    TextureViewDimension, UniformBuffer, VertexFormat, VertexState,
 };
-use bevy::render::renderer::{RenderContext, RenderDevice, ViewQuery};
-use bevy::render::texture::{CachedTexture, TextureCache};
-use bevy::render::view::{ExtractedView, Msaa, ViewTarget};
+use bevy::render::renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery};
+use bevy::render::texture::{CachedTexture, GpuImage, TextureCache};
+use bevy::render::view::{ExtractedView, Msaa, ViewDepthStencilTexture, ViewTarget};
 use bevy::render::{Render, RenderApp, RenderStartup, RenderSystems};
 use bevy::shader::{Shader, ShaderRef};
 use bevy::transform::TransformSystems;
@@ -48,7 +57,7 @@ use half::f16;
 use crate::baked_light::BakedLight;
 use crate::stage::Stage;
 use crate::types::{
-    CameraView, CaptureConfig, CarState, FilmConfig, GameMode, ParentMenu, ReplayPass,
+    CameraView, CaptureConfig, CarState, FilmConfig, GameMode, ParentMenu, Quality, ReplayPass,
     SessionState, Settings, STAGE_MAX_S, STAGE_MIN_S,
 };
 
@@ -60,8 +69,70 @@ use crate::types::{
 pub const SKY_LINEAR: Vec3 = Vec3::new(0.4452012, 0.5271151, 0.5394795);
 /// `new T.Color(0x121a22)` in linear sRGB.
 pub const STUDIO_LINEAR: Vec3 = Vec3::new(0.0060488, 0.0103298, 0.0159963);
+/// C++ `film_card.hpp:123` sky-miss normal fill `{0.015, 0.022, 0.024}`.
+pub const FILM_NORMALS_SKY_LINEAR: Vec3 = Vec3::new(0.015, 0.022, 0.024);
+/// C++ `film.cpp:68` Beat 6a REBUILD dark lattice background `{0.004, 0.009, 0.013}`.
+pub const FILM_LATTICE_BG_LINEAR: Vec3 = Vec3::new(0.004, 0.009, 0.013);
 /// Three.js `renderer.toneMappingExposure = 1.36`.
 pub const TONE_MAPPING_EXPOSURE: f32 = 1.36;
+
+/// Multi-pass Film AOV mode driven by `src/film.rs` via [`FilmRenderOverride`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FilmAovMode {
+    #[default]
+    None,
+    /// Unfogged diffuse albedo (Beat 2-3 Band 1).
+    Albedo,
+    /// Exact C++ `path.cu` pastel teal/periwinkle normals w/ sky `(0.015, 0.022, 0.024)` (Beat 2-3 Band 2).
+    FilmNormals,
+    /// Beat 4 / Beat 6a selective clay (`r.pass = 3`: uniform neutral 0.35 clay).
+    SelectiveClayBeat4,
+    /// Beat 5 selective clay (`r.pass = 2`: preserves ACCENT/LED/orange-teal contact patches & dark floor).
+    SelectiveClayBeat5,
+    /// Raw direct lighting / first-bounce look (Beat 2-3 Band 0).
+    FirstBounce,
+    /// Beat 6a `REBUILD` wireframe lattice.
+    WireframeLattice,
+}
+
+/// Shared contract resource set by `src/film.rs` to control AOV overrides, linear HDR
+/// pass-through to `film_compositor.wgsl`, weather/windscreen hiding, and GPU `MotionBlur`.
+#[derive(Resource, Default, Clone, Debug)]
+pub struct FilmRenderOverride {
+    pub aov_mode: FilmAovMode,
+    /// When true in `GameMode::Film`, `WetOptics` skips bloom & AgX and outputs raw scene-linear HDR.
+    pub bypass_wet_optics_tonemap: bool,
+    /// Hides the windscreen glass, droplets, cracks, and wiper blade on macro/exterior/studio Film shots.
+    pub hide_windscreen_and_wiper: bool,
+    /// Hides the 3D airborne `RainVolume` streaks on Film shots where precipitation is excluded.
+    pub hide_rain_volume: bool,
+    /// `> 0.0` enables Bevy GPU `MotionBlur` on `MainCamera` in live Film mode
+    /// (accepts either shutter duration in seconds e.g. `1/115`, `1/75` or shutter angle `0.05..=1.0`).
+    pub live_motion_blur_shutter: f32,
+}
+
+/// Compute exact Three.js `view.ts:35-36, 141-150` `pixelBudget` & `detailScale` render size.
+pub fn compute_quality_render_size(
+    logical_w: f32,
+    logical_h: f32,
+    scale_factor: f32,
+    quality: Quality,
+) -> UVec2 {
+    let width = logical_w.max(1.0);
+    let height = logical_h.max(1.0);
+    let (budget, detail) = match quality {
+        Quality::Low => (960.0_f32, 0.72_f32),
+        Quality::Medium => (1440.0_f32, 0.90_f32),
+        Quality::High => (1920.0_f32, 1.0_f32),
+    };
+    let ratio = (budget / width)
+        .min(budget * 0.625 / height)
+        .min(scale_factor.max(1.0) * detail);
+    UVec2::new(
+        (width * ratio).round().max(1.0) as u32,
+        (height * ratio).round().max(1.0) as u32,
+    )
+}
 
 /// Custom vertex attribute for folded foliage sheet atlas UV windows (`@location(4)` in `foliage_mist.wgsl`,
 /// `@location(3)` in `inspection.wgsl`). Matches `forest.rs::ATTRIBUTE_PLANT_UV` ID `988540917`.
@@ -347,11 +418,14 @@ pub struct CameraRigState {
     pub aspect: f32,
     pub width: u32,
     pub height: u32,
+    pub render_width: u32,
+    pub render_height: u32,
     pub body_matrix: Mat4,
     pub inv_body_matrix: Mat4,
     pub active_camera_transform: Transform,
     pub active_camera_proj: Mat4,
     pub effective_pass: ReplayPass,
+    pub active_film_aov: FilmAovMode,
     pub is_title_shot: bool,
     pub is_orbit: bool,
     pub is_diagnostics: bool,
@@ -368,11 +442,14 @@ impl Default for CameraRigState {
             aspect: 16.0 / 9.0,
             width: 1280,
             height: 720,
+            render_width: 1152,
+            render_height: 648,
             body_matrix: Mat4::IDENTITY,
             inv_body_matrix: Mat4::IDENTITY,
             active_camera_transform: Transform::IDENTITY,
             active_camera_proj: Mat4::IDENTITY,
             effective_pass: ReplayPass::Regular,
+            active_film_aov: FilmAovMode::None,
             is_title_shot: true,
             is_orbit: false,
             is_diagnostics: false,
@@ -499,10 +576,14 @@ pub struct InspectionUniform {
     pub inv_body: Mat4,
     pub mist_bounds: Vec4,
     pub sky_color: Vec4,
-    /// `(cos(bearing), sin(bearing), alpha_cutoff, mode [0=clay, 1=normals, 2=fill, 3=edges])`
+    /// `(cos(bearing), sin(bearing), alpha_cutoff, mode [0..10])`
     pub bearing_mode: Vec4,
     /// `(is_cutout, clip_cabin, cutout_kind, species_col)`
     pub flags: Vec4,
+    /// `(base_albedo_linear.rgb, has_albedo_tex [0|1])`
+    pub albedo_color: Vec4,
+    /// `(roughness, metallic, emissive_boost, material_class [0..7])`
+    pub surface_params: Vec4,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -669,8 +750,8 @@ pub struct WetOpticsSettings {
     pub normals: f32,
     pub exposure: f32,
     pub encode_srgb: u32,
-    pub _pad0: u32,
-    pub _pad1: u32,
+    pub bypass_tonemap: u32,
+    pub mist_enabled: u32,
 }
 
 impl Default for WetOpticsSettings {
@@ -681,21 +762,43 @@ impl Default for WetOpticsSettings {
             normals: 0.0,
             exposure: TONE_MAPPING_EXPOSURE,
             encode_srgb: 0,
-            _pad0: 0,
-            _pad1: 0,
+            bypass_tonemap: 0,
+            mist_enabled: 1,
         }
     }
+}
+
+#[derive(ShaderType, Debug, Clone, Copy, Default)]
+struct StandardMistParams {
+    world_from_clip: Mat4,
+    view_from_clip: Mat4,
+    mist_bounds: Vec4,
+    sky_color: Vec4,
+    optics_meta: UVec4,
+}
+
+#[derive(Resource, ExtractResource, Clone)]
+#[extract_app(RenderApp)]
+struct StandardMistExtract {
+    mist_image: Handle<Image>,
+    mist_bounds: Vec4,
+    sky_color: Vec4,
+    budget_size: UVec2,
 }
 
 #[derive(Resource)]
 struct WetOpticsPipelines {
     _shader: Handle<Shader>,
     layout: BindGroupLayoutDescriptor,
+    std_mist_msaa_layout: BindGroupLayoutDescriptor,
+    std_mist_single_layout: BindGroupLayoutDescriptor,
     sampler: Sampler,
     extract_id: CachedRenderPipelineId,
     spread_id: CachedRenderPipelineId,
     combine_id: CachedRenderPipelineId,
     display_id: CachedRenderPipelineId,
+    std_mist_msaa_id: CachedRenderPipelineId,
+    std_mist_single_id: CachedRenderPipelineId,
 }
 
 #[derive(Component)]
@@ -724,6 +827,48 @@ fn init_wet_optics_pipelines(
         ),
     );
 
+    let std_mist_msaa_layout = BindGroupLayoutDescriptor::new(
+        "wet_optics_std_mist_msaa_layout",
+        &BindGroupLayoutEntries::with_indices(
+            ShaderStages::FRAGMENT,
+            (
+                (0, texture_2d(TextureSampleType::Float { filterable: true })),
+                (2, sampler(SamplerBindingType::Filtering)),
+                (
+                    4,
+                    texture_2d_multisampled(TextureSampleType::Float { filterable: false }),
+                ),
+                (
+                    5,
+                    texture_2d_multisampled(TextureSampleType::Float { filterable: false }),
+                ),
+                (6, texture_2d(TextureSampleType::Float { filterable: true })),
+                (7, uniform_buffer::<StandardMistParams>(false)),
+            ),
+        ),
+    );
+
+    let std_mist_single_layout = BindGroupLayoutDescriptor::new(
+        "wet_optics_std_mist_single_layout",
+        &BindGroupLayoutEntries::with_indices(
+            ShaderStages::FRAGMENT,
+            (
+                (0, texture_2d(TextureSampleType::Float { filterable: true })),
+                (2, sampler(SamplerBindingType::Filtering)),
+                (6, texture_2d(TextureSampleType::Float { filterable: true })),
+                (7, uniform_buffer::<StandardMistParams>(false)),
+                (
+                    8,
+                    texture_2d(TextureSampleType::Float { filterable: false }),
+                ),
+                (
+                    9,
+                    texture_2d(TextureSampleType::Float { filterable: false }),
+                ),
+            ),
+        ),
+    );
+
     let sampler = render_device.create_sampler(&SamplerDescriptor {
         label: Some("wet_optics_linear_sampler"),
         mag_filter: FilterMode::Linear,
@@ -736,10 +881,13 @@ fn init_wet_optics_pipelines(
 
     let shader: Handle<Shader> = asset_server.load("shaders/wet_optics.wgsl");
 
-    let make_pipeline = |label: &'static str, entry: &'static str, format: TextureFormat| {
+    let make_pipeline = |label: &'static str,
+                         entry: &'static str,
+                         bgl: BindGroupLayoutDescriptor,
+                         format: TextureFormat| {
         pipeline_cache.queue_render_pipeline(RenderPipelineDescriptor {
             label: Some(label.into()),
-            layout: vec![layout.clone()],
+            layout: vec![bgl],
             vertex: VertexState {
                 shader: shader.clone(),
                 shader_defs: Vec::new(),
@@ -767,20 +915,36 @@ fn init_wet_optics_pipelines(
     };
 
     let hdr_format = TextureFormat::Rgba16Float;
-    let extract_id = make_pipeline("wet_optics_extract", "fs_extract", hdr_format);
-    let spread_id = make_pipeline("wet_optics_spread", "fs_spread", hdr_format);
-    let combine_id = make_pipeline("wet_optics_combine", "fs_combine", hdr_format);
+    let extract_id = make_pipeline("wet_optics_extract", "fs_extract", layout.clone(), hdr_format);
+    let spread_id = make_pipeline("wet_optics_spread", "fs_spread", layout.clone(), hdr_format);
+    let combine_id = make_pipeline("wet_optics_combine", "fs_combine", layout.clone(), hdr_format);
     // ViewTarget::post_process_write() destination on an Hdr camera is Rgba16Float.
-    let display_id = make_pipeline("wet_optics_display", "fs_display", hdr_format);
+    let display_id = make_pipeline("wet_optics_display", "fs_display", layout.clone(), hdr_format);
+    let std_mist_msaa_id = make_pipeline(
+        "wet_optics_std_mist_msaa",
+        "fs_std_mist_msaa",
+        std_mist_msaa_layout.clone(),
+        hdr_format,
+    );
+    let std_mist_single_id = make_pipeline(
+        "wet_optics_std_mist_single",
+        "fs_std_mist_single",
+        std_mist_single_layout.clone(),
+        hdr_format,
+    );
 
     commands.insert_resource(WetOpticsPipelines {
         _shader: shader,
         layout,
+        std_mist_msaa_layout,
+        std_mist_single_layout,
         sampler,
         extract_id,
         spread_id,
         combine_id,
         display_id,
+        std_mist_msaa_id,
+        std_mist_single_id,
     });
 }
 
@@ -803,6 +967,8 @@ fn track_render_readiness(
             && pipeline_cache.get_render_pipeline(w.spread_id).is_some()
             && pipeline_cache.get_render_pipeline(w.combine_id).is_some()
             && pipeline_cache.get_render_pipeline(w.display_id).is_some()
+            && pipeline_cache.get_render_pipeline(w.std_mist_msaa_id).is_some()
+            && pipeline_cache.get_render_pipeline(w.std_mist_single_id).is_some()
     });
     readiness.pending_pipelines.store(pending, Ordering::Release);
     readiness.ready_pipelines.store(ready, Ordering::Release);
@@ -820,11 +986,18 @@ fn prepare_wet_optics_textures(
     mut commands: Commands,
     mut texture_cache: ResMut<TextureCache>,
     render_device: Res<RenderDevice>,
+    std_mist: Option<Res<StandardMistExtract>>,
     views: Query<(Entity, &ExtractedView), With<WetOpticsSettings>>,
 ) {
     for (entity, view) in &views {
-        let w = view.viewport.z.max(1);
-        let h = view.viewport.w.max(1);
+        let mut w = view.viewport.z.max(1);
+        let mut h = view.viewport.w.max(1);
+        if let Some(ref sm) = std_mist {
+            if sm.budget_size.x > 0 && sm.budget_size.y > 0 {
+                w = w.min(sm.budget_size.x);
+                h = h.min(sm.budget_size.y);
+            }
+        }
         let tight_w = w.div_ceil(4).max(1);
         let tight_h = h.div_ceil(4).max(1);
         let wide_w = w.div_ceil(12).max(1);
@@ -855,16 +1028,27 @@ fn prepare_wet_optics_textures(
     }
 }
 
+#[derive(Resource, Default)]
+struct StandardMistUniformBuf(UniformBuffer<StandardMistParams>);
+
 fn run_wet_optics_post_process(
     view: ViewQuery<(
         &ViewTarget,
+        &ExtractedView,
         &WetOpticsSettings,
         &DynamicUniformIndex<WetOpticsSettings>,
         &WetOpticsTextures,
+        &Msaa,
+        Option<&ViewDepthStencilTexture>,
+        Option<&ViewPrepassTextures>,
     )>,
     pipelines: Option<Res<WetOpticsPipelines>>,
+    std_mist: Option<Res<StandardMistExtract>>,
+    mut mist_ubuf: ResMut<StandardMistUniformBuf>,
+    gpu_images: Res<RenderAssets<GpuImage>>,
     pipeline_cache: Res<PipelineCache>,
     uniforms: Res<ComponentUniforms<WetOpticsSettings>>,
+    render_queue: Res<RenderQueue>,
     mut ctx: RenderContext,
 ) {
     let Some(pipelines) = pipelines else {
@@ -874,8 +1058,107 @@ fn run_wet_optics_post_process(
         return;
     };
 
-    let (view_target, settings, uniform_index, textures) = view.into_inner();
+    let (
+        view_target,
+        extracted_view,
+        settings,
+        uniform_index,
+        textures,
+        msaa,
+        view_depth,
+        prepass_textures,
+    ) = view.into_inner();
     if view_target.main_texture_format() != TextureFormat::Rgba16Float {
+        return;
+    }
+
+    // Pass 0: Exact `forestMist` on opaque/alpha-mask StandardMaterial pixels (car, gantries,
+    // signs, fences, posts, tape) identified via prepass depth == scene depth, without
+    // double-fogging PavementMaterial or FoliageMistMaterial.
+    if settings.mist_enabled != 0 && settings.normals < 0.5 {
+        if let (Some(sm), Some(depth_tex), Some(prepass)) = (std_mist.as_deref(), view_depth, prepass_textures) {
+            if let (Some(scene_d_view), Some(prepass_d_view), Some(mist_gpu)) = (
+                depth_tex.attachment.depth_stencil_views().depth_only_view(),
+                prepass.depth_only_view(),
+                gpu_images.get(&sm.mist_image),
+            ) {
+                let is_msaa = msaa.samples() > 1;
+                let mist_pipe_opt = if is_msaa {
+                    pipeline_cache.get_render_pipeline(pipelines.std_mist_msaa_id)
+                } else {
+                    pipeline_cache.get_render_pipeline(pipelines.std_mist_single_id)
+                };
+                if let Some(mist_pipe) = mist_pipe_opt {
+                    let clip_from_world =
+                        extracted_view.clip_from_view * extracted_view.world_from_view.to_matrix().inverse();
+                    let mist_params = StandardMistParams {
+                        world_from_clip: clip_from_world.inverse(),
+                        view_from_clip: extracted_view.clip_from_view.inverse(),
+                        mist_bounds: sm.mist_bounds,
+                        sky_color: sm.sky_color,
+                        optics_meta: UVec4::new(msaa.samples(), 0, 0, 0),
+                    };
+                    mist_ubuf.0.set(mist_params);
+                    mist_ubuf.0.write_buffer(ctx.render_device(), &render_queue);
+                    if let Some(ub_binding) = mist_ubuf.0.binding() {
+                        let pp = view_target.post_process_write();
+                        let mist_bg = if is_msaa {
+                            let bgl = pipeline_cache.get_bind_group_layout(&pipelines.std_mist_msaa_layout);
+                            ctx.render_device().create_bind_group(
+                                "wet_optics_std_mist_msaa_bg",
+                                &bgl,
+                                &BindGroupEntries::with_indices((
+                                    (0, pp.source),
+                                    (2, &pipelines.sampler),
+                                    (4, scene_d_view),
+                                    (5, prepass_d_view),
+                                    (6, &mist_gpu.texture_view),
+                                    (7, ub_binding),
+                                )),
+                            )
+                        } else {
+                            let bgl = pipeline_cache.get_bind_group_layout(&pipelines.std_mist_single_layout);
+                            ctx.render_device().create_bind_group(
+                                "wet_optics_std_mist_single_bg",
+                                &bgl,
+                                &BindGroupEntries::with_indices((
+                                    (0, pp.source),
+                                    (2, &pipelines.sampler),
+                                    (6, &mist_gpu.texture_view),
+                                    (7, ub_binding),
+                                    (8, scene_d_view),
+                                    (9, prepass_d_view),
+                                )),
+                            )
+                        };
+                        let mut pass = ctx.command_encoder().begin_render_pass(&RenderPassDescriptor {
+                            label: Some("wet_optics_std_mist_pass"),
+                            color_attachments: &[Some(RenderPassColorAttachment {
+                                view: pp.destination,
+                                depth_slice: None,
+                                resolve_target: None,
+                                ops: Operations {
+                                    load: LoadOp::Clear(Default::default()),
+                                    store: StoreOp::Store,
+                                },
+                            })],
+                            depth_stencil_attachment: None,
+                            timestamp_writes: None,
+                            occlusion_query_set: None,
+                            multiview_mask: None,
+                        });
+                        pass.set_pipeline(mist_pipe);
+                        pass.set_bind_group(0, &mist_bg, &[]);
+                        pass.draw(0..3, 0..1);
+                    }
+                }
+            }
+        }
+    }
+
+    // When `FilmRenderOverride::bypass_wet_optics_tonemap` is set, leave scene-linear HDR
+    // untouched on `ViewTarget` for `film_compositor.wgsl` (zero double-tonemap, zero extra blit).
+    if settings.bypass_tonemap != 0 {
         return;
     }
 
@@ -1257,14 +1540,98 @@ fn build_ss4_env_cubemap(baked: &BakedLight, images: &mut Assets<Image>) -> Hand
     images.add(img)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ActiveInspectionKey {
+    Game(ReplayPass),
+    Film(FilmAovMode),
+}
+
 #[derive(Resource, Default)]
 struct InspectionManager {
-    active_mode: Option<ReplayPass>,
+    active_mode: Option<ActiveInspectionKey>,
     regular_cache: HashMap<(u8, bool), Handle<InspectionMaterial>>,
+    ephemeral_handles: Vec<Handle<InspectionMaterial>>,
     saved_standard: HashMap<Entity, Handle<StandardMaterial>>,
     saved_foliage: HashMap<Entity, Handle<FoliageMistMaterial>>,
     wireframe_clones: Vec<Entity>,
     hidden_weather: Vec<Entity>,
+}
+
+/// Classify a `StandardMaterial` + entity/ancestor `Name` hints into `path.cu:1916-1931` classes:
+///   0=generic, 1=rubber, 2=metal, 3=visor, 4=paint, 5=floor, 6=accent_or_led
+fn classify_standard_material(mat: &StandardMaterial, name_hint: &str) -> (f32, bool) {
+    let em = mat.emissive;
+    let em_peak = em.red.max(em.green).max(em.blue);
+    let srgb = mat.base_color.to_srgba();
+    let c_max = srgb.red.max(srgb.green).max(srgb.blue);
+    let c_min = srgb.red.min(srgb.green).min(srgb.blue);
+    let chroma = c_max - c_min;
+    let sat = if c_max > 1e-4 { chroma / c_max } else { 0.0 };
+    // High-chroma accents (orange front coils, teal rear coils, orange 6-point harness,
+    // red buckle, bronze fittings) + emissive LEDs/contact glow patches stay native in Beat 5!
+    let high_chroma_accent = chroma > 0.22 && sat > 0.42;
+
+    if em_peak > 0.25
+        || high_chroma_accent
+        || name_hint.contains("led")
+        || name_hint.contains("contact")
+        || name_hint.contains("patch")
+        || name_hint.contains("glow")
+        || name_hint.contains("caliper")
+        || name_hint.contains("display")
+        || name_hint.contains("binnacle")
+        || name_hint.contains("cluster")
+        || name_hint.contains("spring")
+        || name_hint.contains("coil")
+    {
+        return (6.0, true);
+    }
+    if name_hint.contains("floor")
+        || name_hint.contains("cyclorama")
+        || name_hint.contains("platen")
+        || name_hint.contains("load")
+        || name_hint.contains("bed")
+        || name_hint.contains("roller")
+        || name_hint.contains("drum")
+    {
+        return (5.0, false);
+    }
+    if name_hint.contains("visor") {
+        return (3.0, false);
+    }
+    if name_hint.contains("tyre")
+        || name_hint.contains("tire")
+        || name_hint.contains("rubber")
+        || name_hint.contains("bushing")
+        || name_hint.contains("wiper")
+        || (c_max < 0.16 && mat.metallic < 0.15 && mat.perceptual_roughness > 0.55)
+    {
+        return (1.0, false);
+    }
+    if mat.metallic > 0.45
+        || name_hint.contains("metal")
+        || name_hint.contains("steel")
+        || name_hint.contains("strut")
+        || name_hint.contains("disc")
+        || name_hint.contains("hub")
+        || name_hint.contains("subframe")
+        || name_hint.contains("cage")
+        || name_hint.contains("wishbone")
+        || name_hint.contains("wheel")
+    {
+        return (2.0, false);
+    }
+    if mat.clearcoat > 0.2
+        || mat.perceptual_roughness < 0.36
+        || (c_max > 0.70 && sat < 0.18)
+        || name_hint.contains("paint")
+        || name_hint.contains("body")
+        || name_hint.contains("shell")
+        || name_hint.contains("helmet")
+    {
+        return (4.0, false);
+    }
+    (0.0, false)
 }
 
 #[derive(Component)]
@@ -1290,15 +1657,31 @@ fn setup_rendering_rig(
     let bearing = (stage_ref.point(stage_ref.hairpin, 0.0).yaw - 1.19) as f32;
     rig.survey_bearing = bearing;
 
+    commands.insert_resource(StandardMistExtract {
+        mist_image: mist.image.clone(),
+        mist_bounds: mist.bounds,
+        sky_color: Vec4::new(SKY_LINEAR.x, SKY_LINEAR.y, SKY_LINEAR.z, 1.0),
+        budget_size: UVec2::new(1280, 720),
+    });
     commands.insert_resource(mist);
 
-    // Spawn main 3D camera (`view.ts`: HDR linear scene -> Transmissive3d -> WetOptics AgX).
+    // Spawn main 3D camera (`view.ts`: HDR linear scene -> Transmissive3d -> MotionBlur -> WetOptics AgX).
     let sky_color = Color::linear_rgb(SKY_LINEAR.x, SKY_LINEAR.y, SKY_LINEAR.z);
     let mut cam_ec = commands.spawn((
         Name::new("MainCamera"),
         MainCamera,
-        Camera3d::default(),
+        Camera3d {
+            depth_texture_usages: Camera3dDepthTextureUsage(
+                (TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING).bits(),
+            ),
+            ..default()
+        },
         Hdr,
+        DepthPrepass,
+        MotionBlur {
+            shutter_angle: 0.0,
+            samples: 0,
+        },
         Camera {
             order: 0,
             clear_color: ClearColorConfig::Custom(sky_color),
@@ -1375,9 +1758,14 @@ fn update_camera_and_optics(
     car_state: Res<CarState>,
     capture_cfg: Res<CaptureConfig>,
     readiness: Res<RenderReadiness>,
+    overrides: (
+        Res<FilmRenderOverride>,
+        Option<Res<crate::car::CarViewOverride>>,
+    ),
     mut session: ResMut<SessionState>,
     windows: Query<&Window>,
     mut mist: ResMut<MistResources>,
+    mut std_mist_extract: ResMut<StandardMistExtract>,
     mut rig: ResMut<CameraRigState>,
     mut main_cam: Query<
         (
@@ -1385,10 +1773,13 @@ fn update_camera_and_optics(
             &mut Projection,
             &mut Camera,
             &mut WetOpticsSettings,
+            &mut MotionBlur,
+            &mut ScreenSpaceTransmission,
         ),
         With<MainCamera>,
     >,
 ) {
+    let (film_override, car_ov) = overrides;
     let dt = time.delta_secs() as f64;
     let freeze_anim_clock = capture_cfg.load_snapshot.is_some() || !readiness.is_ready();
     if !freeze_anim_clock {
@@ -1396,6 +1787,7 @@ fn update_camera_and_optics(
     }
 
     let current_mode = *mode.get();
+    let is_film = current_mode == GameMode::Film;
     let is_title = matches!(
         current_mode,
         GameMode::Loading | GameMode::Title | GameMode::Intro
@@ -1408,7 +1800,21 @@ fn update_camera_and_optics(
         ReplayPass::Regular
     };
 
-    let orbit = effective_pass == ReplayPass::Orbit;
+    let active_film_aov = if is_film {
+        film_override.aov_mode
+    } else {
+        FilmAovMode::None
+    };
+
+    // Align ALL Film studio beats (Beats 2, 3, 4 macro, 5 chassis) to studio mode
+    // whenever `CarViewOverride::force_studio_orbit == Some(true)` so pavement, sky,
+    // mist, and road lighting never leak into studio frames.
+    let force_studio = is_film
+        && car_ov
+            .as_deref()
+            .and_then(|o| o.force_studio_orbit)
+            == Some(true);
+    let orbit = effective_pass == ReplayPass::Orbit || force_studio;
     if orbit && !freeze_anim_clock {
         session.orbit_time += dt;
     }
@@ -1416,13 +1822,26 @@ fn update_camera_and_optics(
     let diagnostics = matches!(
         effective_pass,
         ReplayPass::Clay | ReplayPass::Normals | ReplayPass::Wireframe
-    );
+    ) || active_film_aov != FilmAovMode::None;
 
-    let (win_w, win_h) = windows
+    let (win_w, win_h, log_w, log_h, scale_factor) = windows
         .single()
-        .map(|w| (w.physical_width().max(1), w.physical_height().max(1)))
-        .unwrap_or((1280, 720));
+        .map(|w| {
+            (
+                w.physical_width().max(1),
+                w.physical_height().max(1),
+                w.width().max(1.0),
+                w.height().max(1.0),
+                w.scale_factor().max(1.0),
+            )
+        })
+        .unwrap_or((1280, 720, 1280.0, 720.0, 1.0));
     let aspect = win_w as f32 / win_h as f32;
+    let budget_size = if is_film {
+        UVec2::new(win_w, win_h)
+    } else {
+        compute_quality_render_size(log_w, log_h, scale_factor, settings.quality)
+    };
 
     let body_tf = car_body_transform(&car_state, orbit);
     let body_matrix = body_tf.to_matrix();
@@ -1432,55 +1851,121 @@ fn update_camera_and_optics(
     rig.inv_body_matrix = inv_body_matrix;
     rig.width = win_w;
     rig.height = win_h;
+    rig.render_width = budget_size.x;
+    rig.render_height = budget_size.y;
     rig.aspect = aspect;
     rig.effective_pass = effective_pass;
+    rig.active_film_aov = active_film_aov;
     rig.is_title_shot = is_title;
     rig.is_orbit = orbit;
     rig.is_diagnostics = diagnostics;
 
-    // Background & forestMist enablement matching `view.ts` lines 283-284.
-    let use_studio_bg = orbit
-        || matches!(
-            effective_pass,
-            ReplayPass::Wireframe | ReplayPass::Normals
-        );
-    let bg_vec = if use_studio_bg {
-        STUDIO_LINEAR
-    } else {
-        SKY_LINEAR
+    // Background & forestMist enablement matching `view.ts:283-284` + Film AOV rules.
+    let bg_vec = match active_film_aov {
+        FilmAovMode::FilmNormals => FILM_NORMALS_SKY_LINEAR,
+        FilmAovMode::WireframeLattice => FILM_LATTICE_BG_LINEAR,
+        FilmAovMode::Albedo => SKY_LINEAR,
+        FilmAovMode::SelectiveClayBeat5 => STUDIO_LINEAR,
+        _ => {
+            let use_studio_bg = orbit
+                || matches!(
+                    effective_pass,
+                    ReplayPass::Wireframe | ReplayPass::Normals
+                );
+            if use_studio_bg {
+                STUDIO_LINEAR
+            } else {
+                SKY_LINEAR
+            }
+        }
     };
     let bg_color = Color::linear_rgb(bg_vec.x, bg_vec.y, bg_vec.z);
-    mist.enabled = if !orbit
-        && !matches!(
-            effective_pass,
-            ReplayPass::Normals | ReplayPass::Wireframe
-        ) {
-        1.0
-    } else {
-        0.0
+    mist.enabled = match active_film_aov {
+        FilmAovMode::Albedo
+        | FilmAovMode::FilmNormals
+        | FilmAovMode::SelectiveClayBeat5
+        | FilmAovMode::WireframeLattice => 0.0,
+        FilmAovMode::SelectiveClayBeat4 | FilmAovMode::FirstBounce => {
+            if orbit {
+                0.0
+            } else {
+                1.0
+            }
+        }
+        FilmAovMode::None => {
+            if !orbit
+                && !matches!(
+                    effective_pass,
+                    ReplayPass::Normals | ReplayPass::Wireframe
+                )
+            {
+                1.0
+            } else {
+                0.0
+            }
+        }
     };
 
+    std_mist_extract.mist_bounds = mist.bounds;
+    std_mist_extract.sky_color = Vec4::new(SKY_LINEAR.x, SKY_LINEAR.y, SKY_LINEAR.z, mist.enabled);
+    std_mist_extract.budget_size = budget_size;
+
     // Update main camera unless Film mode owns the camera directly.
-    if let Ok((mut cam_tf, mut projection, mut camera, mut optics)) = main_cam.single_mut() {
+    if let Ok((mut cam_tf, mut projection, mut camera, mut optics, mut mb, mut sst)) =
+        main_cam.single_mut()
+    {
         camera.clear_color = ClearColorConfig::Custom(bg_color);
 
-        let effects = if matches!(effective_pass, ReplayPass::Regular | ReplayPass::Orbit) {
+        sst.quality = match settings.quality {
+            Quality::Low => ScreenSpaceTransmissionQuality::Low,
+            Quality::Medium => ScreenSpaceTransmissionQuality::Medium,
+            Quality::High => ScreenSpaceTransmissionQuality::High,
+        };
+
+        let bypass_tonemap = is_film && film_override.bypass_wet_optics_tonemap;
+        let is_normals_mode = effective_pass == ReplayPass::Normals
+            || active_film_aov == FilmAovMode::FilmNormals;
+        let effects = if !bypass_tonemap
+            && active_film_aov == FilmAovMode::None
+            && matches!(effective_pass, ReplayPass::Regular | ReplayPass::Orbit)
+        {
             1.0
         } else {
             0.0
         };
-        let normals = if effective_pass == ReplayPass::Normals {
-            1.0
-        } else {
-            0.0
-        };
-        optics.pixel_size = Vec2::new(1.0 / win_w as f32, 1.0 / win_h as f32);
+        let normals = if is_normals_mode { 1.0 } else { 0.0 };
+        optics.pixel_size = Vec2::new(
+            1.0 / budget_size.x.max(1) as f32,
+            1.0 / budget_size.y.max(1) as f32,
+        );
         optics.effects = effects;
         optics.normals = normals;
         optics.exposure = TONE_MAPPING_EXPOSURE;
         optics.encode_srgb = 0;
+        optics.bypass_tonemap = if bypass_tonemap { 1 } else { 0 };
+        optics.mist_enabled = if mist.enabled > 0.5 && !diagnostics {
+            1
+        } else {
+            0
+        };
 
-        if current_mode == GameMode::Film {
+        // Wire live Film GPU MotionBlur (`FilmRenderOverride::live_motion_blur_shutter`).
+        if is_film && film_override.live_motion_blur_shutter > 0.0 {
+            let s = film_override.live_motion_blur_shutter;
+            let frame_dt = (dt as f32).clamp(1.0 / 120.0, 1.0 / 15.0);
+            let angle = if s <= 0.05 {
+                (s / frame_dt).clamp(0.05, 1.0)
+            } else {
+                s.clamp(0.0, 1.0)
+            };
+            mb.shutter_angle = angle;
+            mb.samples = 3;
+        } else {
+            mb.shutter_angle = 0.0;
+            mb.samples = 0;
+        }
+
+        if is_film {
             rig.active_shot = "film".to_string();
             rig.active_camera_transform = *cam_tf;
             if let Projection::Perspective(ref p) = *projection {
@@ -1698,37 +2183,73 @@ fn update_foliage_mist_uniforms(
     }
 }
 
-/// Apply/clear `Clay`, `Normals`, and two-pass `Wireframe` inspection overrides cleanly.
+/// Apply/clear Game (`Clay`, `Normals`, `Wireframe`) and Film AOV (`Albedo`, `FilmNormals`,
+/// `SelectiveClayBeat4`, `SelectiveClayBeat5`, `FirstBounce`, `WireframeLattice`) overrides cleanly,
+/// with zero `InspectionMaterial` asset leaks across repeated toggles.
 fn manage_inspection_overrides(
     mut commands: Commands,
     rig: Res<CameraRigState>,
     mist: Res<MistResources>,
     meshes: Res<Assets<Mesh>>,
+    std_mats: Res<Assets<StandardMaterial>>,
+    foliage_mats: Res<Assets<FoliageMistMaterial>>,
     mut mgr: ResMut<InspectionManager>,
     mut inspection_mats: ResMut<Assets<InspectionMaterial>>,
     standard_meshes: Query<
-        (Entity, &Mesh3d, &MeshMaterial3d<StandardMaterial>, Option<&InspectionTarget>),
+        (
+            Entity,
+            &Mesh3d,
+            &MeshMaterial3d<StandardMaterial>,
+            Option<&InspectionTarget>,
+            Option<&Name>,
+            Option<&ChildOf>,
+        ),
         (Without<WireframeEdgeClone>, Without<HideOnInspection>),
     >,
+    parents_q: Query<(Option<&Name>, Option<&ChildOf>)>,
     foliage_meshes: Query<
-        (Entity, &Mesh3d, &MeshMaterial3d<FoliageMistMaterial>, Option<&InspectionTarget>),
+        (
+            Entity,
+            &Mesh3d,
+            &MeshMaterial3d<FoliageMistMaterial>,
+            Option<&InspectionTarget>,
+        ),
         (Without<WireframeEdgeClone>, Without<HideOnInspection>),
     >,
     mut weather_vis: Query<(Entity, &mut Visibility), With<HideOnInspection>>,
 ) {
-    let desired = match rig.effective_pass {
-        ReplayPass::Clay | ReplayPass::Normals | ReplayPass::Wireframe => Some(rig.effective_pass),
-        _ => None,
+    let desired: Option<ActiveInspectionKey> = if rig.active_film_aov != FilmAovMode::None {
+        Some(ActiveInspectionKey::Film(rig.active_film_aov))
+    } else {
+        match rig.effective_pass {
+            ReplayPass::Clay | ReplayPass::Normals | ReplayPass::Wireframe => {
+                Some(ActiveInspectionKey::Game(rig.effective_pass))
+            }
+            _ => None,
+        }
+    };
+
+    let mode_spec = |key: ActiveInspectionKey| -> (f32, Option<f32>, bool, bool) {
+        match key {
+            ActiveInspectionKey::Game(ReplayPass::Clay) => (0.0, None, false, false),
+            ActiveInspectionKey::Game(ReplayPass::Normals) => (1.0, None, false, false),
+            ActiveInspectionKey::Game(ReplayPass::Wireframe) => (2.0, Some(3.0), false, false),
+            ActiveInspectionKey::Film(FilmAovMode::Albedo) => (4.0, None, true, false),
+            ActiveInspectionKey::Film(FilmAovMode::FilmNormals) => (5.0, None, false, false),
+            ActiveInspectionKey::Film(FilmAovMode::SelectiveClayBeat4) => (6.0, None, false, false),
+            ActiveInspectionKey::Film(FilmAovMode::SelectiveClayBeat5) => (7.0, None, true, true),
+            ActiveInspectionKey::Film(FilmAovMode::FirstBounce) => (8.0, None, true, false),
+            ActiveInspectionKey::Film(FilmAovMode::WireframeLattice) => {
+                (9.0, Some(10.0), false, false)
+            }
+            _ => (0.0, None, false, false),
+        }
     };
 
     // Update shared inspection material uniforms every frame while active.
-    if let Some(pass) = desired {
-        let mode_f = match pass {
-            ReplayPass::Clay => 0.0,
-            ReplayPass::Normals => 1.0,
-            ReplayPass::Wireframe => 2.0,
-            _ => 0.0,
-        };
+    if let Some(key) = desired {
+        let (solid_mode, edge_mode_opt, _, _) = mode_spec(key);
+        let edge_mode = edge_mode_opt.unwrap_or(3.0);
         let c = rig.survey_bearing.cos();
         let s = rig.survey_bearing.sin();
         for (_, mat) in inspection_mats.iter_mut() {
@@ -1742,7 +2263,11 @@ fn manage_inspection_overrides(
             );
             mat.uniforms.bearing_mode.x = c;
             mat.uniforms.bearing_mode.y = s;
-            mat.uniforms.bearing_mode.w = if mat.wireframe_edges { 3.0 } else { mode_f };
+            mat.uniforms.bearing_mode.w = if mat.wireframe_edges {
+                edge_mode
+            } else {
+                solid_mode
+            };
         }
     }
 
@@ -1754,7 +2279,7 @@ fn manage_inspection_overrides(
             return;
         }
     } else {
-        // Mode changed: first clear any previous inspection override.
+        // Mode changed: first clear previous inspection override and free ephemeral assets.
         for entity in mgr.wireframe_clones.drain(..) {
             if let Ok(mut ec) = commands.get_entity(entity) {
                 ec.despawn();
@@ -1777,10 +2302,13 @@ fn manage_inspection_overrides(
                 *vis = Visibility::Inherited;
             }
         }
+        for h in mgr.ephemeral_handles.drain(..) {
+            inspection_mats.remove(h.id());
+        }
         mgr.active_mode = desired;
     }
 
-    let Some(pass) = desired else {
+    let Some(key) = desired else {
         return;
     };
 
@@ -1792,15 +2320,11 @@ fn manage_inspection_overrides(
         }
     }
 
-    let is_wireframe = pass == ReplayPass::Wireframe;
+    let (mode_f, edge_mode_opt, needs_mat_props, is_selective_beat5) = mode_spec(key);
+    let is_wireframe = edge_mode_opt.is_some();
+    let edge_mode_f = edge_mode_opt.unwrap_or(3.0);
     let c = rig.survey_bearing.cos();
     let s = rig.survey_bearing.sin();
-    let mode_f = match pass {
-        ReplayPass::Clay => 0.0,
-        ReplayPass::Normals => 1.0,
-        ReplayPass::Wireframe => 2.0,
-        _ => 0.0,
-    };
 
     fn get_or_create_regular(
         cache: &mut HashMap<(u8, bool), Handle<InspectionMaterial>>,
@@ -1810,6 +2334,7 @@ fn manage_inspection_overrides(
         c: f32,
         s: f32,
         mode_f: f32,
+        edge_mode_f: f32,
         attr_mask: u8,
         wireframe_edges: bool,
     ) -> Handle<InspectionMaterial> {
@@ -1826,8 +2351,15 @@ fn manage_inspection_overrides(
                     mist.sky_linear.z,
                     mist.enabled,
                 ),
-                bearing_mode: Vec4::new(c, s, 0.5, if wireframe_edges { 3.0 } else { mode_f }),
+                bearing_mode: Vec4::new(
+                    c,
+                    s,
+                    0.5,
+                    if wireframe_edges { edge_mode_f } else { mode_f },
+                ),
                 flags: Vec4::ZERO,
+                albedo_color: Vec4::new(0.5, 0.5, 0.5, 0.0),
+                surface_params: Vec4::new(0.55, 0.0, 0.0, 0.0),
             },
             cutout_tex: mist.white_fallback.clone(),
             mist_tex: mist.image.clone(),
@@ -1839,22 +2371,79 @@ fn manage_inspection_overrides(
     }
 
     // Swap StandardMaterial meshes.
-    for (entity, mesh, mat_handle, target) in &standard_meshes {
+    for (entity, mesh, mat_handle, target, name, child_of) in &standard_meshes {
+        let mut name_hint = String::new();
+        if let Some(n) = name {
+            name_hint.push_str(&n.as_str().to_ascii_lowercase());
+        }
+        let mut cur_parent = child_of.map(|c| c.parent());
+        for _ in 0..3 {
+            if let Some(p_ent) = cur_parent {
+                if let Ok((p_name, p_parent)) = parents_q.get(p_ent) {
+                    if let Some(pn) = p_name {
+                        name_hint.push(' ');
+                        name_hint.push_str(&pn.as_str().to_ascii_lowercase());
+                    }
+                    cur_parent = p_parent.map(|c| c.parent());
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        let std_mat = std_mats.get(&mat_handle.0);
+        let (mat_class, preserve_native) = std_mat
+            .map(|m| classify_standard_material(m, &name_hint))
+            .unwrap_or((0.0, false));
+        if is_selective_beat5 && preserve_native {
+            // Beat 5 selective clay (`path.cu:1916`): keep ACCENT / LED / coils / harness / contact strips native.
+            continue;
+        }
+
         let attr_mask = mesh_inspection_attr_mask(meshes.get(&mesh.0));
         mgr.saved_standard.insert(entity, mat_handle.0.clone());
+
+        let (base_rgb, base_tex_opt, rough, metal) = if let Some(m) = std_mat {
+            let lin = m.base_color.to_linear();
+            (
+                Vec3::new(lin.red, lin.green, lin.blue),
+                m.base_color_texture.clone(),
+                m.perceptual_roughness,
+                m.metallic,
+            )
+        } else {
+            (Vec3::splat(0.5), None, 0.55, 0.0)
+        };
+
         let (solid_h, edge_h) = if let Some(t) = target {
-            let cut_tex = t.cutout_tex.clone().unwrap_or_else(|| mist.white_fallback.clone());
+            let cut_tex = t
+                .cutout_tex
+                .clone()
+                .or(base_tex_opt)
+                .unwrap_or_else(|| mist.white_fallback.clone());
             let base = InspectionUniform {
                 inv_body: rig.inv_body_matrix,
                 mist_bounds: mist.bounds,
-                sky_color: Vec4::new(mist.sky_linear.x, mist.sky_linear.y, mist.sky_linear.z, mist.enabled),
+                sky_color: Vec4::new(
+                    mist.sky_linear.x,
+                    mist.sky_linear.y,
+                    mist.sky_linear.z,
+                    mist.enabled,
+                ),
                 bearing_mode: Vec4::new(c, s, t.alpha_cutoff, mode_f),
                 flags: Vec4::new(
-                    if t.cutout_kind > 0.0 || t.clip_cabin { 1.0 } else { 0.0 },
+                    if t.cutout_kind > 0.0 || t.clip_cabin {
+                        1.0
+                    } else {
+                        0.0
+                    },
                     if t.clip_cabin { 1.0 } else { 0.0 },
                     t.cutout_kind,
                     t.species_col,
                 ),
+                albedo_color: Vec4::new(base_rgb.x, base_rgb.y, base_rgb.z, 1.0),
+                surface_params: Vec4::new(rough, metal, 0.0, mat_class),
             };
             let sh = inspection_mats.add(InspectionMaterial {
                 uniforms: base,
@@ -1863,17 +2452,55 @@ fn manage_inspection_overrides(
                 wireframe_edges: false,
                 attr_mask,
             });
-            let eh = inspection_mats.add(InspectionMaterial {
-                uniforms: InspectionUniform {
-                    bearing_mode: Vec4::new(c, s, t.alpha_cutoff, 3.0),
-                    ..base
-                },
-                cutout_tex: cut_tex,
+            mgr.ephemeral_handles.push(sh.clone());
+            let eh = if is_wireframe {
+                let h = inspection_mats.add(InspectionMaterial {
+                    uniforms: InspectionUniform {
+                        bearing_mode: Vec4::new(c, s, t.alpha_cutoff, edge_mode_f),
+                        ..base
+                    },
+                    cutout_tex: cut_tex,
+                    mist_tex: mist.image.clone(),
+                    wireframe_edges: true,
+                    attr_mask,
+                });
+                mgr.ephemeral_handles.push(h.clone());
+                Some(h)
+            } else {
+                None
+            };
+            (sh, eh)
+        } else if needs_mat_props {
+            let has_tex = base_tex_opt.is_some();
+            let tex = base_tex_opt.unwrap_or_else(|| mist.white_fallback.clone());
+            let base = InspectionUniform {
+                inv_body: rig.inv_body_matrix,
+                mist_bounds: mist.bounds,
+                sky_color: Vec4::new(
+                    mist.sky_linear.x,
+                    mist.sky_linear.y,
+                    mist.sky_linear.z,
+                    mist.enabled,
+                ),
+                bearing_mode: Vec4::new(c, s, 0.5, mode_f),
+                flags: Vec4::ZERO,
+                albedo_color: Vec4::new(
+                    base_rgb.x,
+                    base_rgb.y,
+                    base_rgb.z,
+                    if has_tex { 1.0 } else { 0.0 },
+                ),
+                surface_params: Vec4::new(rough, metal, 0.0, mat_class),
+            };
+            let sh = inspection_mats.add(InspectionMaterial {
+                uniforms: base,
+                cutout_tex: tex,
                 mist_tex: mist.image.clone(),
-                wireframe_edges: true,
+                wireframe_edges: false,
                 attr_mask,
             });
-            (sh, eh)
+            mgr.ephemeral_handles.push(sh.clone());
+            (sh, None)
         } else {
             let sh = get_or_create_regular(
                 &mut mgr.regular_cache,
@@ -1883,20 +2510,26 @@ fn manage_inspection_overrides(
                 c,
                 s,
                 mode_f,
+                edge_mode_f,
                 attr_mask,
                 false,
             );
-            let eh = get_or_create_regular(
-                &mut mgr.regular_cache,
-                &mut inspection_mats,
-                &rig,
-                &mist,
-                c,
-                s,
-                mode_f,
-                attr_mask,
-                true,
-            );
+            let eh = if is_wireframe {
+                Some(get_or_create_regular(
+                    &mut mgr.regular_cache,
+                    &mut inspection_mats,
+                    &rig,
+                    &mist,
+                    c,
+                    s,
+                    mode_f,
+                    edge_mode_f,
+                    attr_mask,
+                    true,
+                ))
+            } else {
+                None
+            };
             (sh, eh)
         };
 
@@ -1905,12 +2538,12 @@ fn manage_inspection_overrides(
             .remove::<MeshMaterial3d<StandardMaterial>>()
             .insert(MeshMaterial3d(solid_h));
 
-        if is_wireframe {
+        if let Some(eh) = edge_h {
             let clone = commands
                 .spawn((
                     WireframeEdgeClone,
                     Mesh3d(mesh.0.clone()),
-                    MeshMaterial3d(edge_h),
+                    MeshMaterial3d(eh),
                     Transform::IDENTITY,
                     NoFrustumCulling,
                 ))
@@ -1924,19 +2557,40 @@ fn manage_inspection_overrides(
     for (entity, mesh, mat_handle, target) in &foliage_meshes {
         let attr_mask = mesh_inspection_attr_mask(meshes.get(&mesh.0));
         mgr.saved_foliage.insert(entity, mat_handle.0.clone());
+        let fol_mat = foliage_mats.get(&mat_handle.0);
+        let (fol_tint, fol_tex_opt) = match fol_mat {
+            Some(fm) => (fm.uniforms.tint.truncate(), Some(fm.albedo_tex.clone())),
+            None => (Vec3::new(0.18, 0.24, 0.14), None),
+        };
+
         let (solid_h, edge_h) = if let Some(t) = target {
-            let cut_tex = t.cutout_tex.clone().unwrap_or_else(|| mist.white_fallback.clone());
+            let cut_tex = t
+                .cutout_tex
+                .clone()
+                .or(fol_tex_opt)
+                .unwrap_or_else(|| mist.white_fallback.clone());
             let base = InspectionUniform {
                 inv_body: rig.inv_body_matrix,
                 mist_bounds: mist.bounds,
-                sky_color: Vec4::new(mist.sky_linear.x, mist.sky_linear.y, mist.sky_linear.z, mist.enabled),
+                sky_color: Vec4::new(
+                    mist.sky_linear.x,
+                    mist.sky_linear.y,
+                    mist.sky_linear.z,
+                    mist.enabled,
+                ),
                 bearing_mode: Vec4::new(c, s, t.alpha_cutoff, mode_f),
                 flags: Vec4::new(
-                    if t.cutout_kind > 0.0 || t.clip_cabin { 1.0 } else { 0.0 },
+                    if t.cutout_kind > 0.0 || t.clip_cabin {
+                        1.0
+                    } else {
+                        0.0
+                    },
                     if t.clip_cabin { 1.0 } else { 0.0 },
                     t.cutout_kind,
                     t.species_col,
                 ),
+                albedo_color: Vec4::new(fol_tint.x, fol_tint.y, fol_tint.z, 1.0),
+                surface_params: Vec4::new(0.75, 0.0, 0.0, 0.0),
             };
             let sh = inspection_mats.add(InspectionMaterial {
                 uniforms: base,
@@ -1945,17 +2599,55 @@ fn manage_inspection_overrides(
                 wireframe_edges: false,
                 attr_mask,
             });
-            let eh = inspection_mats.add(InspectionMaterial {
-                uniforms: InspectionUniform {
-                    bearing_mode: Vec4::new(c, s, t.alpha_cutoff, 3.0),
-                    ..base
-                },
-                cutout_tex: cut_tex,
+            mgr.ephemeral_handles.push(sh.clone());
+            let eh = if is_wireframe {
+                let h = inspection_mats.add(InspectionMaterial {
+                    uniforms: InspectionUniform {
+                        bearing_mode: Vec4::new(c, s, t.alpha_cutoff, edge_mode_f),
+                        ..base
+                    },
+                    cutout_tex: cut_tex,
+                    mist_tex: mist.image.clone(),
+                    wireframe_edges: true,
+                    attr_mask,
+                });
+                mgr.ephemeral_handles.push(h.clone());
+                Some(h)
+            } else {
+                None
+            };
+            (sh, eh)
+        } else if needs_mat_props {
+            let has_tex = fol_tex_opt.is_some();
+            let tex = fol_tex_opt.unwrap_or_else(|| mist.white_fallback.clone());
+            let base = InspectionUniform {
+                inv_body: rig.inv_body_matrix,
+                mist_bounds: mist.bounds,
+                sky_color: Vec4::new(
+                    mist.sky_linear.x,
+                    mist.sky_linear.y,
+                    mist.sky_linear.z,
+                    mist.enabled,
+                ),
+                bearing_mode: Vec4::new(c, s, 0.5, mode_f),
+                flags: Vec4::ZERO,
+                albedo_color: Vec4::new(
+                    fol_tint.x,
+                    fol_tint.y,
+                    fol_tint.z,
+                    if has_tex { 1.0 } else { 0.0 },
+                ),
+                surface_params: Vec4::new(0.78, 0.0, 0.0, 0.0),
+            };
+            let sh = inspection_mats.add(InspectionMaterial {
+                uniforms: base,
+                cutout_tex: tex,
                 mist_tex: mist.image.clone(),
-                wireframe_edges: true,
+                wireframe_edges: false,
                 attr_mask,
             });
-            (sh, eh)
+            mgr.ephemeral_handles.push(sh.clone());
+            (sh, None)
         } else {
             let sh = get_or_create_regular(
                 &mut mgr.regular_cache,
@@ -1965,20 +2657,26 @@ fn manage_inspection_overrides(
                 c,
                 s,
                 mode_f,
+                edge_mode_f,
                 attr_mask,
                 false,
             );
-            let eh = get_or_create_regular(
-                &mut mgr.regular_cache,
-                &mut inspection_mats,
-                &rig,
-                &mist,
-                c,
-                s,
-                mode_f,
-                attr_mask,
-                true,
-            );
+            let eh = if is_wireframe {
+                Some(get_or_create_regular(
+                    &mut mgr.regular_cache,
+                    &mut inspection_mats,
+                    &rig,
+                    &mist,
+                    c,
+                    s,
+                    mode_f,
+                    edge_mode_f,
+                    attr_mask,
+                    true,
+                ))
+            } else {
+                None
+            };
             (sh, eh)
         };
 
@@ -1987,12 +2685,12 @@ fn manage_inspection_overrides(
             .remove::<MeshMaterial3d<FoliageMistMaterial>>()
             .insert(MeshMaterial3d(solid_h));
 
-        if is_wireframe {
+        if let Some(eh) = edge_h {
             let clone = commands
                 .spawn((
                     WireframeEdgeClone,
                     Mesh3d(mesh.0.clone()),
-                    MeshMaterial3d(edge_h),
+                    MeshMaterial3d(eh),
                     Transform::IDENTITY,
                     NoFrustumCulling,
                 ))
@@ -2043,6 +2741,7 @@ impl Plugin for PostAndPassesPlugin {
 
         app.insert_resource(readiness)
             .init_resource::<CameraRigState>()
+            .init_resource::<FilmRenderOverride>()
             .init_resource::<InspectionManager>()
             .init_resource::<StudioWireframeOverlay>()
             .init_resource::<StudioWireManager>()
@@ -2052,6 +2751,7 @@ impl Plugin for PostAndPassesPlugin {
                 MaterialPlugin::<StudioWireMaterial>::default(),
                 ExtractComponentPlugin::<WetOpticsSettings>::default(),
                 UniformComponentPlugin::<WetOpticsSettings>::default(),
+                ExtractResourcePlugin::<StandardMistExtract>::default(),
             ))
             .configure_sets(
                 PostUpdate,
@@ -2074,6 +2774,7 @@ impl Plugin for PostAndPassesPlugin {
         if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
             render_app
                 .insert_resource(render_readiness)
+                .init_resource::<StandardMistUniformBuf>()
                 .add_systems(RenderStartup, init_wet_optics_pipelines)
                 .add_systems(
                     Render,
@@ -2085,6 +2786,7 @@ impl Plugin for PostAndPassesPlugin {
                 .add_systems(
                     Core3d,
                     run_wet_optics_post_process
+                        .after(motion_blur)
                         .before(tonemapping)
                         .in_set(Core3dSystems::PostProcess),
                 );

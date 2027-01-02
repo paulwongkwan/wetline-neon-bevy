@@ -2591,11 +2591,12 @@ fn build_damper_head() -> Sections {
     g
 }
 
-fn build_coil_mesh() -> Mesh {
+fn build_coil_mesh() -> (Mesh, Vec<[f32; 3]>, Vec<[f32; 2]>) {
     let n = 128usize;
     let around = 8usize;
     let mut pos = Vec::with_capacity((n + 1) * around);
     let mut norm = Vec::with_capacity((n + 1) * around);
+    let mut rise = Vec::with_capacity((n + 1) * around);
     let mut idx = Vec::with_capacity(n * around * 6);
     for i in 0..=n {
         let u = i as f32 / n as f32;
@@ -2603,15 +2604,18 @@ fn build_coil_mesh() -> Mesh {
         let (sa, ca) = angle.sin_cos();
         let slope = (0.24 - 0.1008 * (TAU * u).cos()) / (6.25 * TAU * 0.062);
         let inv_n = 1.0 / (1.0f32).hypot(slope);
-        let y_base = 0.24 * u - 0.1008 / TAU * (TAU * u).sin();
+        let r_coeff = [u, -(TAU * u).sin() / TAU];
         for j in 0..around {
             let a = TAU * j as f32 / around as f32;
             let (s, c) = a.sin_cos();
             let nx = ca * c + sa * inv_n * slope * s;
             let ny = inv_n * s;
             let nz = sa * c - ca * inv_n * slope * s;
-            pos.push([0.062 * ca + COIL_WIRE * nx, y_base + COIL_WIRE * ny, 0.062 * sa + COIL_WIRE * nz]);
+            // Base vertical position has y_center = 0.0; `deform_coil_mesh` offsets y by h*u + taper*r_coeff[1]
+            // keeping the circular 0.00935m wire diameter constant at all travel heights (strut.ts:79-113).
+            pos.push([0.062 * ca + COIL_WIRE * nx, COIL_WIRE * ny, 0.062 * sa + COIL_WIRE * nz]);
             norm.push([nx, ny, nz]);
+            rise.push(r_coeff);
             if i < n {
                 let a0 = (i * around + j) as u32;
                 let b0 = (i * around + (j + 1) % around) as u32;
@@ -2619,12 +2623,43 @@ fn build_coil_mesh() -> Mesh {
             }
         }
     }
+    let mut init_pos = pos.clone();
+    let init_h = 0.24f32;
+    let init_taper = (init_h * 0.42).min((init_h - COIL_WIRE * 2.0 * 6.25).max(0.0));
+    for (p, r) in init_pos.iter_mut().zip(rise.iter()) {
+        p[1] += init_h * r[0] + init_taper * r[1];
+    }
     let uvs = vec![[0.0f32, 0.0]; pos.len()];
-    Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
-        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, pos)
+    let mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, init_pos)
         .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, norm)
         .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
-        .with_inserted_indices(Indices::U32(idx))
+        .with_inserted_indices(Indices::U32(idx));
+    (mesh, pos, rise)
+}
+
+fn deform_coil_mesh(mesh: &mut Mesh, base_pos: &[[f32; 3]], rise: &[[f32; 2]], h: f32) {
+    let taper = (h * 0.42).min((h - COIL_WIRE * 2.0 * 6.25).max(0.0));
+    let mut out = Vec::with_capacity(base_pos.len());
+    for (bp, r) in base_pos.iter().zip(rise.iter()) {
+        out.push([bp[0], bp[1] + h * r[0] + taper * r[1], bp[2]]);
+    }
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, out);
+}
+
+/// 7-ridge cosine platen bump profile for Beat 5 (`car_chassis.inc:1730-1873`).
+fn platen_bump_height(z: f32, travel: f32) -> f32 {
+    let u = z - travel;
+    let mut h = 0.0f32;
+    for k in 0..7 {
+        let ctr = -1.6 + k as f32 * 0.62;
+        let d = (u - ctr).abs();
+        if d < 0.22 {
+            let amp = if k % 2 == 0 { 0.022 } else { 0.016 };
+            h = h.max(amp * 0.5 * (1.0 + (PI * d / 0.22).cos()));
+        }
+    }
+    h
 }
 
 fn build_upright() -> Sections {
@@ -2979,7 +3014,8 @@ struct StrutCorner {
     shock: Entity,
     cap: Entity,
     rod: Entity,
-    coil: Entity,
+    coil_mesh: Handle<Mesh>,
+    last_coil_h: f32,
     foot: Vec3,
     top: Vec3,
     links: Vec<StrutLink>,
@@ -3017,6 +3053,9 @@ struct CarRig {
     studio_root: Option<Entity>,
     load_bed: Option<Entity>,
     load_bed_floor: Option<Entity>,
+    load_bed_rollers: Vec<Entity>,
+    coil_base_pos: Vec<[f32; 3]>,
+    coil_rise: Vec<[f32; 2]>,
     wiper_arm: Option<Entity>,
     handbrake: Option<Entity>,
     steering_rim: Option<Entity>,
@@ -3044,7 +3083,7 @@ struct CarRig {
     driver_skin: Option<DriverSkin>,
     driver_mesh: Option<Handle<Mesh>>,
     glove_skins: Vec<(Handle<Mesh>, GloveCuffSkin)>,
-    last_skinned_state: (f32, f32, f32, f32),
+    last_skinned_state: [f32; 7],
     driver_bones: DriverBones,
     last_gear: i32,
     shift_changed_at: f64,
@@ -3071,6 +3110,9 @@ fn spawn_car_root(mut commands: Commands) {
         studio_root: None,
         load_bed: None,
         load_bed_floor: None,
+        load_bed_rollers: Vec::new(),
+        coil_base_pos: Vec::new(),
+        coil_rise: Vec::new(),
         wiper_arm: None,
         handbrake: None,
         steering_rim: None,
@@ -3098,7 +3140,7 @@ fn spawn_car_root(mut commands: Commands) {
         driver_skin: None,
         driver_mesh: None,
         glove_skins: Vec::new(),
-        last_skinned_state: (f32::NAN, 0.0, 0.0, 0.0),
+        last_skinned_state: [f32::NAN, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         driver_bones: DriverBones {
             spine: None,
             neck: None,
@@ -4079,7 +4121,9 @@ fn build_car_when_ready(
     let arm_sec = build_link(false);
     let tie_sec = build_link(true);
     let feed_sec = build_brake_hose();
-    let coil_mesh_h = meshes.add(build_coil_mesh());
+    let (coil_template, coil_base_pos, coil_rise) = build_coil_mesh();
+    rig.coil_base_pos = coil_base_pos;
+    rig.coil_rise = coil_rise;
     let piston_mesh_h = meshes.add(Cylinder::new(0.016, 1.0));
     let front_coil_mat = materials.add(StandardMaterial {
         base_color: Color::srgb_u8(0xe8, 0xa8, 0x45),
@@ -4165,15 +4209,16 @@ fn build_car_when_ready(
             .id();
         commands.entity(shock).add_child(rod);
 
-        let coil = commands
+        let corner_coil_mh = meshes.add(coil_template.clone());
+        let _coil = commands
             .spawn((
-                Mesh3d(coil_mesh_h.clone()),
+                Mesh3d(corner_coil_mh.clone()),
                 MeshMaterial3d(if front { front_coil_mat.clone() } else { rear_coil_mat.clone() }),
                 Transform::from_xyz(0.0, LOWER_SEAT + SEAT_GAP, 0.0),
                 CarChassisMesh,
             ))
             .id();
-        commands.entity(shock).add_child(coil);
+        commands.entity(shock).add_child(_coil);
 
         let mut links = Vec::new();
         let mut add_link = |sec: &Sections, anchor: Vec3, eye: Vec3| {
@@ -4199,7 +4244,8 @@ fn build_car_when_ready(
             shock,
             cap,
             rod,
-            coil,
+            coil_mesh: corner_coil_mh,
+            last_coil_h: 0.24,
             foot: Vec3::new(-s * 0.158, 0.076, 0.0),
             top: Vec3::from_array(tower_pos(s, front)),
             links,
@@ -4215,6 +4261,29 @@ fn build_car_when_ready(
     commands.entity(studio_root).add_child(bed);
     rig.load_bed = Some(bed);
     build_load_bed_drums().spawn(&mut commands, bed, &mut meshes, &studio_finishes, "Load bed rollers", true);
+    // Spinning guide-roller sleeves (radius 0.054m, load-bed.ts:48) driven by platen_travel / state.s
+    let roller_mesh = meshes.add(Cylinder::new(0.054, 0.114));
+    let roller_mat_steel = studio_finishes[&FinishId::SubSteel].clone();
+    let roller_mat_rubber = studio_finishes[&FinishId::SubRubber].clone();
+    for s in [-1.0f32, 1.0] {
+        let x = 0.74 * s;
+        for i in -5i32..=5 {
+            let z = i as f32 * 1.22 / 3.0;
+            for j in [-1.0f32, 1.0] {
+                let re = commands
+                    .spawn((
+                        Mesh3d(roller_mesh.clone()),
+                        MeshMaterial3d(if i.abs() == 3 { roller_mat_rubber.clone() } else { roller_mat_steel.clone() }),
+                        Transform::from_xyz(x + j * 0.131, -0.11, z)
+                            .with_rotation(Quat::from_rotation_z(PI * 0.5)),
+                        CarChassisMesh,
+                    ))
+                    .id();
+                commands.entity(bed).add_child(re);
+                rig.load_bed_rollers.push(re);
+            }
+        }
+    }
     build_load_bed_tracks().spawn(&mut commands, bed, &mut meshes, &studio_finishes, "Load bed contact strips", true);
 
     // Soft radial glow texture for tyre contact pressure patches (matches load-bed.ts)
@@ -4257,8 +4326,14 @@ fn build_car_when_ready(
         let pm = materials.add(StandardMaterial {
             base_color: col,
             base_color_texture: Some(glow_tex.clone()),
+            emissive: if front {
+                LinearRgba::rgb(2.4, 0.78, 0.04)
+            } else {
+                LinearRgba::rgb(0.04, 1.85, 1.65)
+            },
+            emissive_texture: Some(glow_tex.clone()),
             alpha_mode: AlphaMode::Blend,
-            unlit: true,
+            unlit: false,
             ..default()
         });
         let pe = commands
@@ -4414,6 +4489,7 @@ fn update_car_system(
     pass: Res<ReplayPass>,
     state: Res<CarState>,
     ov: Res<CarViewOverride>,
+    film_ov: Option<Res<crate::post_and_passes::FilmRenderOverride>>,
     mut rig: ResMut<CarRig>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
@@ -4428,7 +4504,8 @@ fn update_car_system(
     let in_title_menu = matches!(*mode.get(), GameMode::Title | GameMode::Loading)
         || (matches!(*mode.get(), GameMode::Settings | GameMode::Controls) && *parent_menu == ParentMenu::Title);
     let exterior_shot = ov.force_exterior.unwrap_or(in_title_menu || *camera == CameraView::Chase);
-    let show_cabin = !exterior_shot || orbit;
+    // Per cabin.ts:95: hide cabin/cage/dash/driver in Bonnet AND exterior shots (Title/Settings/Controls/Chase)!
+    let show_cabin = (!exterior_shot && *camera == CameraView::Onboard) || orbit;
 
     // 1. Vehicle world transform (exact view.ts::frame convention)
     if let Ok(mut tf) = transforms.get_mut(rig.body_root) {
@@ -4459,9 +4536,13 @@ fn update_car_system(
     set_vis(&mut vis, rig.bonnet, !orbit && !exterior_shot);
     set_vis(&mut vis, rig.cabin_root, show_cabin);
     set_vis(&mut vis, rig.cabin_lining, show_cabin && !orbit);
+    let in_film_aov = film_ov
+        .as_ref()
+        .is_some_and(|f| f.aov_mode != crate::post_and_passes::FilmAovMode::None);
     let show_visor = show_cabin
         && !orbit
         && !exterior_shot
+        && !in_film_aov
         && !matches!(*pass, ReplayPass::Clay | ReplayPass::Wireframe | ReplayPass::Normals);
     set_vis(&mut vis, rig.visor_overlay, show_visor);
     if let Some(ref vm_h) = rig.visor_mat
@@ -4666,12 +4747,15 @@ fn update_car_system(
                 tf.rotation = grips[idx];
             }
         }
-        let (ls, lb, lt, lr) = rig.last_skinned_state;
-        let need_reskin = ls.is_nan()
-            || (steering - ls).abs() > 0.012
-            || (state.brake as f32 - lb).abs() > 0.01
-            || (state.throttle as f32 - lt).abs() > 0.01
-            || (rig.regrip - lr).abs() > 0.01;
+        let prev = rig.last_skinned_state;
+        let need_reskin = prev[0].is_nan()
+            || (steering - prev[0]).abs() > 0.012
+            || (state.brake as f32 - prev[1]).abs() > 0.01
+            || (state.throttle as f32 - prev[2]).abs() > 0.01
+            || (rig.regrip - prev[3]).abs() > 0.01
+            || (look - prev[4]).abs() > 0.01
+            || (roll - prev[5]).abs() > 0.004
+            || (kick - prev[6]).abs() > 0.01;
         if need_reskin
             && let Some(ref skin) = rig.driver_skin
             && let Some(ref mh) = rig.driver_mesh
@@ -4696,7 +4780,7 @@ fn update_car_system(
                         cuff_skin.apply_cuff(&mut gl_mesh, grips[idx], hands[idx], elbows[idx]);
                     }
                 }
-                rig.last_skinned_state = (steering, state.brake as f32, state.throttle as f32, rig.regrip);
+                rig.last_skinned_state = [steering, state.brake as f32, state.throttle as f32, rig.regrip, look, roll, kick];
             }
         }
     }
@@ -4721,6 +4805,14 @@ fn update_car_system(
         {
             tf.rotation = pose.inverse();
         }
+        // Animate load bed guide rollers driven by Beat 5 `platen_travel` (or live `state.s`)
+        let travel = ov.platen_travel.unwrap_or(state.s as f32);
+        let roll_angle = -travel / 0.054;
+        for &re in &rig.load_bed_rollers {
+            if let Ok(mut tf) = transforms.get_mut(re) {
+                tf.rotation = Quat::from_rotation_x(roll_angle) * Quat::from_rotation_z(PI * 0.5);
+            }
+        }
         let mut lowest = 0.0f32;
         for (i, w) in state.wheels.iter().enumerate() {
             let side = if i % 2 == 0 { -1.0f32 } else { 1.0 };
@@ -4729,12 +4821,13 @@ fn update_car_system(
             let axis = pose * Vec3::new(w.steer.cos() as f32, 0.0, w.steer.sin() as f32);
             let shoulder = 0.073 * axis.y.abs();
             let gap = if w.load == 0.0 { (state.air as f32 * 0.35).min(0.036) } else { 0.0 };
-            let h = hub.y - 0.313 - shoulder - gap + 0.002 * (w.load as f32).min(1.35);
+            let bump = if ov.platen_travel.is_some() { platen_bump_height(z, travel) } else { 0.0 };
+            let h = hub.y - 0.313 - shoulder - gap + 0.002 * (w.load as f32).min(1.35) + bump;
             lowest = lowest.min(h);
             if let Some(pe) = rig.pressure_patches.get(i).copied()
                 && let Ok(mut tf) = transforms.get_mut(pe)
             {
-                tf.translation = Vec3::new(hub.x, h + 0.002, hub.z);
+                tf.translation = Vec3::new(hub.x, h + 0.003, hub.z);
                 let press = (w.load as f32).clamp(0.0, 1.5);
                 tf.scale = Vec3::new(0.85 + 0.2 * press, 1.0, 0.85 + 0.25 * press);
             }
@@ -4742,12 +4835,15 @@ fn update_car_system(
                 && let Some(mut m) = materials.get_mut(mh)
             {
                 let press = (w.load as f32).clamp(0.0, 1.5);
-                let alpha = (0.30 + 0.55 * press).clamp(0.0, 0.92);
-                m.base_color = if i < 2 {
-                    Color::srgba(1.0, 0.44, 0.08, alpha)
+                let alpha = (0.34 + 0.56 * press).clamp(0.0, 0.94);
+                let glow = 0.75 + 1.65 * press;
+                if i < 2 {
+                    m.base_color = Color::srgba(1.0, 0.326, 0.018, alpha);
+                    m.emissive = LinearRgba::rgb(2.4 * glow, 0.78 * glow, 0.04 * glow);
                 } else {
-                    Color::srgba(0.06, 0.80, 0.72, alpha)
-                };
+                    m.base_color = Color::srgba(0.014, 0.75, 0.667, alpha);
+                    m.emissive = LinearRgba::rgb(0.04 * glow, 1.85 * glow, 1.65 * glow);
+                }
             }
         }
         if let Some(fl) = rig.load_bed_floor
@@ -4757,18 +4853,34 @@ fn update_car_system(
         }
 
         // Articulated corner struts
-        for (i, c) in rig.corners.iter().enumerate() {
+        for i in 0..rig.corners.len() {
+            let (side, front, hub_e, spin_e, shock_e, cap_e, rod_e, foot, top, last_coil_h, coil_mh) = {
+                let c = &rig.corners[i];
+                (
+                    c.side,
+                    c.front,
+                    c.hub,
+                    c.spin,
+                    c.shock,
+                    c.cap,
+                    c.rod,
+                    c.foot,
+                    c.top,
+                    c.last_coil_h,
+                    c.coil_mesh.clone(),
+                )
+            };
             let w: WheelState = state.wheels[i];
-            let hub_pos = Vec3::new(c.side * 0.74, 0.314 + w.spring as f32, if c.front { -1.22 } else { 1.22 });
+            let hub_pos = Vec3::new(side * 0.74, 0.314 + w.spring as f32, if front { -1.22 } else { 1.22 });
             let hub_rot = Quat::from_rotation_y(-w.steer as f32);
-            if let Ok(mut tf) = transforms.get_mut(c.hub) {
+            if let Ok(mut tf) = transforms.get_mut(hub_e) {
                 tf.translation = hub_pos;
                 tf.rotation = hub_rot;
             }
-            if let Ok(mut tf) = transforms.get_mut(c.spin) {
+            if let Ok(mut tf) = transforms.get_mut(spin_e) {
                 tf.rotation = Quat::from_rotation_x(-w.spin as f32);
             }
-            for lk in &c.links {
+            for lk in &rig.corners[i].links {
                 let end = hub_rot * lk.eye + hub_pos;
                 let delta = end - lk.anchor;
                 let len = delta.length().max(1e-4);
@@ -4778,28 +4890,30 @@ fn update_car_system(
                     tf.scale = Vec3::new(1.0, len, 1.0);
                 }
             }
-            let shock_pos = hub_rot * c.foot + hub_pos;
-            let delta = c.top - shock_pos;
+            let shock_pos = hub_rot * foot + hub_pos;
+            let delta = top - shock_pos;
             let len = delta.length().max(1e-4);
-            if let Ok(mut tf) = transforms.get_mut(c.shock) {
+            if let Ok(mut tf) = transforms.get_mut(shock_e) {
                 tf.translation = shock_pos;
                 tf.rotation = Quat::from_rotation_arc(Vec3::Y, delta / len);
             }
             let upper = (LOWER_SEAT + SEAT_GAP * 2.0 + 0.118).max(len - UPPER_SEAT);
-            if let Ok(mut tf) = transforms.get_mut(c.cap) {
+            if let Ok(mut tf) = transforms.get_mut(cap_e) {
                 tf.translation.y = upper;
             }
-            if let Ok(mut tf) = transforms.get_mut(c.rod) {
+            if let Ok(mut tf) = transforms.get_mut(rod_e) {
                 tf.translation.y = (upper + LOWER_SEAT) * 0.5;
                 tf.scale.y = (upper - LOWER_SEAT).max(0.05);
             }
-            if let Ok(mut tf) = transforms.get_mut(c.coil) {
-                let h = (upper - LOWER_SEAT - 2.0 * SEAT_GAP).max(0.08);
-                tf.scale.y = h / 0.24;
+            let h = (upper - LOWER_SEAT - 2.0 * SEAT_GAP).max(0.08);
+            if (h - last_coil_h).abs() > 0.0008
+                && let Some(mut cm) = meshes.get_mut(&coil_mh)
+            {
+                deform_coil_mesh(&mut cm, &rig.coil_base_pos, &rig.coil_rise, h);
+                rig.corners[i].last_coil_h = h;
             }
         }
     }
-    let _ = &ov.platen_travel;
 }
 
 pub struct CarPlugin;
@@ -4809,7 +4923,13 @@ impl Plugin for CarPlugin {
         app.add_plugins(MaterialPlugin::<HelmetVisorMaterial>::default())
             .init_resource::<CarViewOverride>()
             .add_systems(Startup, (spawn_car_root, load_car_assets))
-            .add_systems(Update, (build_car_when_ready, update_car_system).chain());
+            .add_systems(Update, build_car_when_ready)
+            .add_systems(
+                PostUpdate,
+                update_car_system
+                    .after(crate::post_and_passes::CameraRigUpdate)
+                    .before(bevy::transform::TransformSystems::Propagate),
+            );
     }
 }
 

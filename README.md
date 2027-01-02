@@ -7,8 +7,8 @@
 [![Rust 2024](https://img.shields.io/badge/Rust-2024%20Edition-dea584?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Bevy 0.20.1](https://img.shields.io/badge/Bevy-0.20.1-232326?logo=bevy&logoColor=white)](https://bevyengine.org/)
 [![Vulkan / WGSL](https://img.shields.io/badge/Renderer-Vulkan%20%2F%20Pure%20WGSL-ac162c?logo=vulkan&logoColor=white)](assets/shaders/)
-[![Tests 20/20](https://img.shields.io/badge/Tests-20%2F20%20Passing-2ea44f)](src/)
-[![Visual Parity 95.78%](https://img.shields.io/badge/Game%20Parity-95.78%25%20Mean-ffc547?labelColor=0c1215)](tools/error_budget.json)
+[![Tests 22/22](https://img.shields.io/badge/Tests-22%2F22%20Passing-2ea44f)](src/)
+[![Visual Parity 96.09%](https://img.shields.io/badge/Game%20Parity-96.09%25%20Mean-ffc547?labelColor=0c1215)](tools/error_budget.json)
 [![4K 30fps Film](https://img.shields.io/badge/Film-4K%2030fps%2045s-0ea5e9)](https://youtu.be/1WuZ1G5E6G0)
 
 ![WETLINE Title Screen — Rust + Bevy 0.20.1 (Vulkan)](docs/images/title.jpg)
@@ -24,8 +24,8 @@ A complete, standalone Rust / Bevy `0.20.1` port of [`RemakeBench/wetline-gpt-6.
 [![Watch the 4K Bevy Film on YouTube](docs/images/youtube_thumb.jpg)](https://youtu.be/1WuZ1G5E6G0)
 
 - **Watch on YouTube:** [https://youtu.be/1WuZ1G5E6G0](https://youtu.be/1WuZ1G5E6G0)
-- **Play / Download 1080p MP4 in repo (`24.2 MiB`):** [`docs/media/wetline_1080p.mp4`](docs/media/wetline_1080p.mp4) — H.264 `1920×1080`, `30 fps`, `yuv420p`, `48 kHz` stereo AAC (`128 kbps`), `45.000 s` exact (also attached to [Release `v1.0.0`](https://github.com/paulwongkwan/wetline-neon-bevy/releases/tag/v1.0.0)).
-- **True 4K (`3840×2160`) export:** Run `--film --frames 1-1350 --resolution 3840x2160 --export-wav wetline_4k.wav --export-mp4 wetline_4k.mp4 --exit-after` to reproduce the `619.7 MiB` BT.709 H.264 High Level `5.1` master locally (or watch online on YouTube above).
+- **Play / Download 1080p MP4 in repo (`22.8 MiB`):** [`docs/media/wetline_1080p.mp4`](docs/media/wetline_1080p.mp4) — H.264 `1920×1080`, `30 fps`, `yuv420p`, `48 kHz` stereo AAC (`128 kbps`), `45.000 s` exact (also attached to [Release `v1.0.0`](https://github.com/paulwongkwan/wetline-neon-bevy/releases/tag/v1.0.0)).
+- **True 4K (`3840×2160`) export:** Run `--film --frames 1-1350 --resolution 3840x2160 --shutter-samples 4 --crf 14 --export-wav wetline_4k.wav --export-mp4 wetline_4k.mp4 --exit-after` to reproduce the `606.1 MiB` (`112.98 Mbps`) BT.709 H.264 High master featuring the 4-stage HDR GPU film pipeline, dual-plate Beats 2–6b, and 4-subframe shutter motion blur (or watch online on YouTube above).
 
 | Beat | Frames | Time | Shot / Breakdown Pass |
 | :---: | :---: | :---: | :--- |
@@ -35,47 +35,48 @@ A complete, standalone Rust / Bevy `0.20.1` port of [`RemakeBench/wetline-gpt-6.
 | **4** | `691–870` | `00:23–00:29` | Macro binnacle (`WATER 91°C \| OIL 104°C`) & gloved hands + diagonal clay-to-beauty wipe |
 | **5** | `871–1050` | `00:29–00:35` | Exposed studio chassis orbit on moving bump platen (amber front / teal rear coil springs) |
 | **6** | `1051–1230` | `00:35–00:41` | Wireframe rebuild handover, clay Kestrel Forest, cyan droplet mask & road water-film pass |
-| **7** | `1231–1350` | `00:41–00:45` | Airborne crest jump, `FLYING FINISH` gantry, and Keel-stroke `WETLINE` / `rendered in C++` title |
+| **7** | `1231–1350` | `00:41–00:45` | Airborne crest jump, `FLYING FINISH` gantry, and Keel-stroke `WETLINE` / `rendered in Rust` title |
 
 | Beat 1 — Onboard KM 7 (`t=2.8s`) | Beat 2 — 3D Breakdown Card (`t=14.7s`) |
 | :---: | :---: |
-| ![Film Beat 1 — Onboard KM 7, rain droplets & wiper](docs/images/film_beat1_km7.jpg) | ![Film Beat 2 — Studio wireframe & 5-band projective card](docs/images/film_beat2_card.jpg) |
-| **Beat 6 — Clay → Wet Forest Wipe (`t=36.3s`)** | **Beat 7 — Keel-Stroke Title Card (`t=44.0s`)** |
-| ![Film Beat 6 — Clay forest wiping to wet asphalt](docs/images/film_beat6_wipe.jpg) | ![Film Beat 7 — WETLINE title card](docs/images/film_beat7_title.jpg) |
+| ![Film Beat 1 — Onboard KM 7, motion-blurred wiper & rain](docs/images/film_beat1_km7.jpg) | ![Film Beat 2 — Spotless studio wireframe & HDR 5-band card](docs/images/film_beat2_card.jpg) |
+| **Beat 5 — Selective Clay Chassis (`t=32.0s`)** | **Beat 6b — Cyan Droplets Pass (`t=38.0s`)** |
+| ![Film Beat 5 — Exposed studio chassis with amber/teal coils & orange harness](docs/images/film_beat5_chassis.jpg) | ![Film Beat 6b — Real GPU cyan droplet inspection fade](docs/images/film_beat6_droplets.jpg) |
+
+<div align="center">
+
+**Beat 7 — Keel-Stroke Title Card (`t=44.0s`, `"rendered in Rust"`)**
+
+![Film Beat 7 — WETLINE rendered in Rust title card](docs/images/film_beat7_title.jpg)
+
+</div>
 
 ---
 
 ## 1:1 Visual Parity vs Three.js WebGPU Reference
 
-Measured quantitatively with [`tools/compare_screenshots.py`](tools/compare_screenshots.py) and [`tools/error_budget.py`](tools/error_budget.py) across all 16 deterministic `1280×720` shots (round 10, `0` real errors across all 19 logs):
+Measured quantitatively with [`tools/compare_screenshots.py`](tools/compare_screenshots.py) and [`tools/error_budget.py`](tools/error_budget.py) across all 16 deterministic `1280×720` game shots and all 23 film proof stills (`0` real errors across all 20 logs, `22/22` tests passing):
 
-- **Game Suite Mean (16 shots):** **`95.78%`** pixel similarity (`0.00%` global color/exposure bias vs `95.73%` affine ceiling)
-- **Film Suite Mean (6 OptiX path-traced stills):** **`88.94%`** pixel similarity (`f1321` title card **`97.11%`**, `f0442` **`89.03%`**, `f1089` **`88.12%`**)
+- **Game Suite Mean (16 shots):** **`96.09%`** pixel similarity (`pass_normals` **`97.97%`**, `pause` **`97.95%`**, `pass_clay` **`97.92%`**, `racing_chase` **`97.82%`**, `pass_wireframe` **`93.08%`**)
+- **Film Suite Mean (all 23 proof stills vs 4K OptiX):** **`87.31%`** pixel similarity (`f1321` title card **`97.31%`**, `f0481` **`90.01%`**, `f0901` **`89.49%`**, `f0961` **`89.28%`**, `f1021` **`89.28%`**)
+- **Core 6 Film Screens:** `f1321` **`97.31%`** · `f0442` **`89.93%`** · `f1089` **`88.96%`** · `f0085` **`86.61%`** · `f1260` **`86.59%`**
 
 ### Side-by-Side: Three.js WebGPU Reference vs Rust + Bevy `0.20.1` (Vulkan)
 
-![Side-by-side Onboard Replay Comparison — 95.54% / 89.67% SSIM](docs/images/compare_onboard.jpg)
+![Side-by-side Onboard Replay Comparison — 96.02% Pixel Sim](docs/images/compare_onboard.jpg)
 
-![Side-by-side Chase Camera Comparison — 97.05% / 22.98 dB](docs/images/compare_chase.jpg)
+![Side-by-side Chase Camera Comparison — 97.82% Pixel Sim](docs/images/compare_chase.jpg)
 
-| Shot | Pixel Sim | Global SSIM | Win SSIM | PSNR |
-| :--- | :---: | :---: | :---: | :---: |
-| `pause` | **97.89%** | 91.65% | 88.34% | 23.36 dB |
-| `pass_clay` | **97.73%** | 95.08% | 85.70% | 22.89 dB |
-| `pass_normals` | **97.36%** | 94.82% | 88.83% | 21.46 dB |
-| `racing_chase` | **97.05%** | 89.51% | 86.25% | 22.98 dB |
-| `results` | **96.70%** | 83.90% | 80.98% | 18.95 dB |
-| `settings` | **96.39%** | 80.84% | 73.35% | 20.95 dB |
-| `racing_bonnet` | **96.12%** | 88.66% | 65.00% | 22.25 dB |
-| `pass_road` | **95.55%** | 90.07% | 82.03% | 21.56 dB |
-| `pass_regular` | **95.54%** | 89.67% | 81.86% | 21.42 dB |
-| `pass_droplets` | **95.53%** | 89.23% | 84.03% | 20.93 dB |
-| `controls` | **95.49%** | 66.04% | 62.86% | 19.03 dB |
-| `pass_orbit` | **95.38%** | 85.54% | 77.92% | 21.01 dB |
-| `title` | **95.32%** | 90.89% | 66.29% | 21.05 dB |
-| `countdown` | **94.59%** | 88.60% | 71.44% | 19.81 dB |
-| `racing_onboard` | **94.08%** | 87.52% | 64.55% | 19.44 dB |
-| `pass_wireframe` | **91.72%** | 72.82% | 61.40% | 16.88 dB |
+| Shot | Pixel Sim | Shot | Pixel Sim |
+| :--- | :---: | :--- | :---: |
+| `pass_normals` | **97.97%** | `pass_road` | **96.02%** |
+| `pause` | **97.95%** | `pass_droplets` | **95.54%** |
+| `pass_clay` | **97.92%** | `controls` | **95.51%** |
+| `racing_chase` | **97.82%** | `pass_orbit` | **95.35%** |
+| `results` | **96.77%** | `title` | **95.35%** |
+| `racing_bonnet` | **96.45%** | `countdown` | **94.94%** |
+| `settings` | **96.41%** | `racing_onboard` | **94.27%** |
+| `pass_regular` | **96.02%** | `pass_wireframe` | **93.08%** |
 
 ---
 
@@ -137,12 +138,12 @@ cargo run --bin wetline -- --film
 
 # Export the 45s 4K (3840x2160, 30 fps) film MP4 + 48 kHz stereo WAV
 cargo run --bin wetline -- --film --frames 1-1350 --resolution 3840x2160 \
-  --export-wav wetline_4k.wav --export-mp4 wetline_4k.mp4 --exit-after
+  --shutter-samples 4 --crf 14 --export-wav wetline_4k.wav --export-mp4 wetline_4k.mp4 --exit-after
 
 # Optional faster dev link (must be launched via Cargo)
 cargo run --features dev_dynamic --bin wetline
 
-# Run all 20 unit tests (including exact stage & 240 Hz physics math-oracle parity)
+# Run all 22 unit tests (including exact stage & 240 Hz physics math-oracle parity)
 cargo test --bins
 ```
 

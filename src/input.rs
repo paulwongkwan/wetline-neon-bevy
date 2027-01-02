@@ -12,6 +12,18 @@ use bevy::input::gamepad::{GamepadAxis, GamepadButton};
 use bevy::input::keyboard::KeyCode;
 use bevy::input::mouse::MouseButton;
 use bevy::prelude::*;
+use bevy::window::WindowFocused;
+
+/// Tracks whether the primary game window currently has OS focus.
+/// Read by `audio.rs` to mute on blur and written by `handle_window_focus_system`.
+#[derive(Resource, Debug, Clone, Copy)]
+pub struct WindowFocusState(pub bool);
+
+impl Default for WindowFocusState {
+    fn default() -> Self {
+        Self(true)
+    }
+}
 
 /// Discrete UI / menu actions shared between keyboard, gamepad, and HUD buttons.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -108,16 +120,50 @@ pub struct InputPlugin;
 
 impl Plugin for InputPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<UiControlState>().add_systems(
-            Update,
-            (
-                update_startup_mode_system,
-                poll_input_and_actions_system,
-                apply_ui_actions_system,
-                advance_mode_timers_system,
-            )
-                .chain(),
-        );
+        app.init_resource::<UiControlState>()
+            .init_resource::<WindowFocusState>()
+            .add_systems(
+                Update,
+                (
+                    handle_window_focus_system,
+                    update_startup_mode_system,
+                    poll_input_and_actions_system,
+                    apply_ui_actions_system,
+                    advance_mode_timers_system,
+                )
+                    .chain(),
+            );
+    }
+}
+
+fn handle_window_focus_system(
+    mut events: MessageReader<WindowFocused>,
+    mut focus: ResMut<WindowFocusState>,
+    mode: Res<State<GameMode>>,
+    mut next_mode: ResMut<NextState<GameMode>>,
+    mut suspended: ResMut<SuspendedMode>,
+    mut input: ResMut<InputState>,
+    mut ui: ResMut<UiControlState>,
+) {
+    for ev in events.read() {
+        focus.0 = ev.focused;
+        if !ev.focused {
+            flush_input(&mut input, &mut ui);
+            match *mode.get() {
+                GameMode::Racing => {
+                    *suspended = SuspendedMode::Racing;
+                    next_mode.set(GameMode::Pause);
+                }
+                GameMode::Countdown => {
+                    *suspended = SuspendedMode::Countdown;
+                    next_mode.set(GameMode::Pause);
+                }
+                GameMode::Intro => {
+                    ui.intro_blurred = true;
+                }
+                _ => {}
+            }
+        }
     }
 }
 
@@ -333,17 +379,23 @@ fn poll_input_and_actions_system(
         GameMode::Countdown | GameMode::Racing => {
             if act_pause || act_back_kb {
                 ui.push(UiAction::Pause);
-            } else if act_camera {
+            }
+            if act_camera {
                 ui.push(UiAction::CycleCamera);
-            } else if act_wiper {
+            }
+            if act_wiper {
                 ui.push(UiAction::CycleWiper);
-            } else if (act_reset || pad_back) && current == GameMode::Racing {
+            }
+            if (act_reset || pad_back) && current == GameMode::Racing {
                 ui.last_reset = true;
-            } else if act_shift_up {
+            }
+            if act_shift_up {
                 ui.last_shift = 1;
-            } else if act_shift_down {
+            }
+            if act_shift_down {
                 ui.last_shift = -1;
-            } else if act_trans {
+            }
+            if act_trans {
                 ui.push(UiAction::ToggleTransmission);
             }
         }
@@ -417,6 +469,20 @@ fn poll_input_and_actions_system(
         GameMode::Settings | GameMode::Controls => {
             if act_back || (act_accept && current == GameMode::Controls) {
                 ui.push(UiAction::BackFromSubmenu);
+            } else if current == GameMode::Settings && (act_accept || act_handbrake) {
+                match ui.focus_index.unwrap_or(0) {
+                    0 => {
+                        let next_q = match settings.quality {
+                            Quality::Low => Quality::Medium,
+                            Quality::Medium => Quality::High,
+                            Quality::High => Quality::Low,
+                        };
+                        ui.push(UiAction::SetQuality(next_q));
+                    }
+                    4 => ui.push(UiAction::SetAuto(!settings.auto)),
+                    5 => ui.push(UiAction::BackFromSubmenu),
+                    _ => {}
+                }
             } else if current == GameMode::Settings && (act_up || act_down) {
                 let cur = ui.focus_index.unwrap_or(0);
                 ui.focus_index = Some(if act_up {
@@ -426,6 +492,7 @@ fn poll_input_and_actions_system(
                 });
             } else if current == GameMode::Settings && (act_left || act_right) {
                 let dir = if act_left { -1.0_f32 } else { 1.0_f32 };
+                let vol_step = if input.uses_pad { 0.05 } else { 0.01 };
                 match ui.focus_index.unwrap_or(0) {
                     0 => {
                         let q = match (settings.quality, dir < 0.0) {
@@ -436,7 +503,7 @@ fn poll_input_and_actions_system(
                         ui.push(UiAction::SetQuality(q));
                     }
                     1 => ui.push(UiAction::SetVolume(
-                        (settings.volume + dir * 0.05).clamp(0.0, 1.0),
+                        (settings.volume + dir * vol_step).clamp(0.0, 1.0),
                     )),
                     2 => ui.push(UiAction::SetSensitivity(
                         (settings.sensitivity + dir * 0.05).clamp(0.4, 1.6),
@@ -804,41 +871,21 @@ fn advance_mode_timers_system(
         GameMode::Title | GameMode::Settings | GameMode::Controls => {
             session.title_time += dt;
         }
-        GameMode::Countdown => {
-            session.countdown = (session.countdown - dt).max(0.0);
-            let elapsed = LAUNCH_DELAY_SECS - session.countdown;
-            session.lights = (1.0 + (elapsed * 5.0 / LAUNCH_DELAY_SECS).floor())
-                .clamp(1.0, 5.0) as u8;
-            if session.countdown <= 0.0 {
-                session.lights = 6;
-                next_mode.set(GameMode::Racing);
-            }
-        }
         GameMode::Racing => {
-            session.lights = if car.clock < 1.0 { 6 } else { 0 };
+            // `physics.rs` owns `countdown`, `lights`, and `replay_cursor` (single authoritative clock).
+            // Record personal best once here on finish so `NEW BEST` and `best_splits` never race.
             if car.stopped && !ui.results_recorded {
                 record_best(car.finish, &car.splits, &mut best, &mut store);
                 ui.results_recorded = true;
                 next_mode.set(GameMode::Results);
             }
         }
-        GameMode::Replay => {
-            if session.replay_playing && session.replay_duration > 0.0 {
-                session.replay_cursor =
-                    (session.replay_cursor + dt).clamp(0.0, session.replay_duration);
-                if session.replay_cursor >= session.replay_duration {
-                    session.replay_playing = false;
-                }
+        GameMode::Results => {
+            // Also catch transitions into Results driven directly by `physics.rs`.
+            if !ui.results_recorded && car.finish > 0.0 {
+                record_best(car.finish, &car.splits, &mut best, &mut store);
+                ui.results_recorded = true;
             }
-            let to_launch = LAUNCH_DELAY_SECS - car.time;
-            session.lights = if to_launch > 0.0 {
-                (1.0 + ((LAUNCH_DELAY_SECS - to_launch) * 5.0 / LAUNCH_DELAY_SECS).floor())
-                    .clamp(1.0, 5.0) as u8
-            } else if car.clock < 1.0 {
-                6
-            } else {
-                0
-            };
         }
         GameMode::Film => {
             if film_cfg.playing && film_cfg.export_dir.is_none() && film_cfg.export_mp4.is_none() {
@@ -851,7 +898,7 @@ fn advance_mode_timers_system(
                 }
             }
         }
-        GameMode::Loading | GameMode::Intro | GameMode::Pause | GameMode::Results => {}
+        GameMode::Loading | GameMode::Intro | GameMode::Countdown | GameMode::Pause | GameMode::Replay => {}
     }
 }
 

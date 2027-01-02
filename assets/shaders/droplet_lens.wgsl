@@ -73,8 +73,10 @@ struct Mesh {
 };
 
 struct DropletLensUniform {
-    // (mask [0|1], low_quality [0|1], rain_slots [8192|12288|14336], pad)
+    // (mask [0|1], low_quality [0|1], rain_slots [8192|12288|14336], film_mode [0|1])
     params: vec4<f32>,
+    // (wiper_angle_rad, blade_side [-1|1], blade_speed_norm [0..1], mud_silt [0..1])
+    blade_info: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> view: View;
@@ -139,95 +141,113 @@ fn vertex(in: VertexInput) -> VertexOutput {
     let rain_slots = u.params.z;
     let low = u.params.y;
     let count = rain_slots + SILT;
-    let index = f32(in.stamp_index);
-    let slot = glsl_mod(index, count);
-    let id_f = select(slot + RAIN - rain_slots, slot, slot < rain_slots);
-    let id = i32(id_f);
-    let ribbon = index < count;
-
-    let texel = vec2<i32>(id % WIDTH, id / WIDTH);
-    let a = textureLoad(state_tex, texel, 0);
-    let b = textureLoad(state_tex, texel + vec2<i32>(0, ROWS), 0);
-    let c = textureLoad(state_tex, texel + vec2<i32>(0, ROWS * 2), 0);
-
-    let attached = a.z < 0.0;
-    let soil = a.w;
-    let dirty = soil > 0.1;
-    let seed = c.w;
-    let phase = tsl_hash(id_f + 5531.0) * PI_2;
-    let spread = in.uv * 2.0 - 1.0;
 
     var axis = vec2<f32>(1.0, 0.0);
     var centre = vec2<f32>(0.0);
     var offset = vec2<f32>(0.0);
-    var opacity = smoothstep(0.0, 0.31, b.z);
+    var opacity: f32 = 0.0;
     var stamp = vec4<f32>(0.0);
+    var soil: f32 = 0.0;
+    var seed: f32 = 0.5;
+    var phase: f32 = 0.0;
+    var p_local = vec2<f32>(0.0);
 
-    if (b.z > 0.0 && index < count * 2.0) {
-        if (ribbon) {
-            if (attached) {
-                // Swept arc parameterised by chord and sagitta in moving tangent frame.
-                let amt = c.y - c.x;
-                let half_a = abs(amt) * 0.5;
-                let mid = c.x + amt * 0.5;
-                let wear = sin(b.x * 345.0) * 0.19 + seed * 0.44 + 0.46;
-                let width = abs(a.z) * wear * select(0.49, 0.69, dirty) + 0.00082;
-                let sag = b.x * (1.0 - cos(half_a));
-                let y = spread.y * (width * 1.5 + sag * 0.5) + sag * 0.5;
-                axis = vec2<f32>(cos(mid), -sin(mid));
-                centre = vec2<f32>(sin(mid), cos(mid)) * (b.x * cos(half_a));
-                offset = vec2<f32>(spread.x * b.x * sin(half_a), y);
-                stamp = vec4<f32>(spread.x, y / width, sag / width, 2.0);
-                opacity *= select(0.028, 0.62, dirty) * wear * exp(c.z * -0.32);
-                if (!dirty && (seed < 0.81 || low > 0.5)) {
-                    opacity = 0.0;
+    if (in.stamp_index == 0xFFFFFFFEu) {
+        // Dedicated full-windscreen polar wiper blade smear & lip wave quad (kind = 4.0).
+        let pane_h: f32 = 0.8330216;
+        let py = in.uv.y * (pane_h - 0.024) + 0.012;
+        let half_w = 0.745 - 0.075 * (py / pane_h) - 0.012;
+        let px = (in.uv.x * 2.0 - 1.0) * half_w - 0.075;
+        p_local = vec2<f32>(px, py);
+        opacity = 1.0;
+        soil = u.blade_info.w;
+        stamp = vec4<f32>(px, py, 0.0, 4.0);
+    } else {
+        let index = f32(in.stamp_index);
+        let slot = glsl_mod(index, count);
+        let id_f = select(slot + RAIN - rain_slots, slot, slot < rain_slots);
+        let id = i32(id_f);
+        let ribbon = index < count;
+
+        let texel = vec2<i32>(id % WIDTH, id / WIDTH);
+        let a = textureLoad(state_tex, texel, 0);
+        let b = textureLoad(state_tex, texel + vec2<i32>(0, ROWS), 0);
+        let c = textureLoad(state_tex, texel + vec2<i32>(0, ROWS * 2), 0);
+
+        let attached = a.z < 0.0;
+        soil = a.w;
+        let dirty = soil > 0.1;
+        seed = c.w;
+        phase = tsl_hash(id_f + 5531.0) * PI_2;
+        let spread = in.uv * 2.0 - 1.0;
+        opacity = smoothstep(0.0, 0.31, b.z);
+
+        if (b.z > 0.0 && index < count * 2.0) {
+            if (ribbon) {
+                if (attached) {
+                    // Swept arc parameterised by chord and sagitta in moving tangent frame.
+                    let amt = c.y - c.x;
+                    let half_a = abs(amt) * 0.5;
+                    let mid = c.x + amt * 0.5;
+                    let wear = sin(b.x * 345.0) * 0.19 + seed * 0.44 + 0.46;
+                    let width = abs(a.z) * wear * select(0.49, 0.69, dirty) + 0.00082;
+                    let sag = b.x * (1.0 - cos(half_a));
+                    let y = spread.y * (width * 1.5 + sag * 0.5) + sag * 0.5;
+                    axis = vec2<f32>(cos(mid), -sin(mid));
+                    centre = vec2<f32>(sin(mid), cos(mid)) * (b.x * cos(half_a));
+                    offset = vec2<f32>(spread.x * b.x * sin(half_a), y);
+                    stamp = vec4<f32>(spread.x, y / width, sag / width, 2.0);
+                    opacity *= select(0.028, 0.62, dirty) * wear * exp(c.z * -0.32);
+                    if (!dirty && (seed < 0.81 || low > 0.5)) {
+                        opacity = 0.0;
+                    }
+                } else {
+                    // Pinned runnel trail behind moving free bead.
+                    let delta = a.xy - c.xy;
+                    let len = max(length(delta), 0.00001);
+                    axis = delta / len;
+                    centre = mix(a.xy, c.xy, 0.5);
+                    let width = a.z * (seed * 0.48 + select(0.26, 0.44, dirty)) + 0.00078;
+                    offset = vec2<f32>(spread.x * len * 0.5, spread.y * 2.1 * width);
+                    stamp = vec4<f32>(in.uv.x, spread.y * 2.1, len * 68.0, 1.0);
+                    opacity *= smoothstep(0.005, 0.026, len) * smoothstep(0.00047, 0.00148, a.z) * 0.84;
                 }
             } else {
-                // Pinned runnel trail behind moving free bead.
-                let delta = a.xy - c.xy;
-                let len = max(length(delta), 0.00001);
-                axis = delta / len;
-                centre = mix(a.xy, c.xy, 0.5);
-                let width = a.z * (seed * 0.48 + select(0.26, 0.44, dirty)) + 0.00078;
-                offset = vec2<f32>(spread.x * len * 0.5, spread.y * 2.1 * width);
-                stamp = vec4<f32>(in.uv.x, spread.y * 2.1, len * 68.0, 1.0);
-                opacity *= smoothstep(0.005, 0.026, len) * smoothstep(0.00047, 0.00148, a.z) * 0.84;
+                // Refracting lens cap (either free bead or riding the wiper lip).
+                let r = abs(a.z);
+                var radius = r * (seed * 0.64 + 1.47) * select(1.0, 0.53, dirty);
+                var smear = vec2<f32>(cos(phase), sin(phase)) * radius * (seed * 0.56 + 0.31);
+                if (attached) {
+                    let norm = vec2<f32>(sin(a.y), cos(a.y));
+                    let leading = sin(b.x * 194.0 + a.y) * 0.0035 + 0.010 + seed * 0.0065
+                        + sin(b.x * 52.0 - a.y * 0.65) * 0.0034;
+                    centre = norm * b.x + tangent_vec(norm) * b.y * leading;
+                    radius = r * 1.19 + 0.00082;
+                    smear = tangent_vec(norm) * (seed * 0.008 + 0.002);
+                    opacity *= select(0.53, 0.0, b.y == 0.0);
+                } else {
+                    centre = a.xy;
+                    let swept_zone = 1.0 - smoothstep(0.54, 0.71, length(a.xy));
+                    let spread_wet = smoothstep(1.2, 3.6, c.z) * select(0.79, 0.0, dirty) + 0.21;
+                    radius *= swept_zone * spread_wet + 1.03;
+                    smear += b.xy * 0.013;
+                    opacity *= smoothstep(0.0, 0.042, c.z);
+                }
+                axis = smear / max(length(smear), 0.000001);
+                let blur = low * 0.00076 + 0.00111;
+                let size = sqrt(radius * radius + blur * blur);
+                let leg = length(smear) * 0.5 / size;
+                let ratio = radius / size;
+                opacity *= ratio * ratio;
+                offset = spread * vec2<f32>(leg + 1.56, 1.56) * size;
+                stamp = vec4<f32>(offset / size, leg, select(0.0, 3.0, attached));
             }
         } else {
-            // Refracting lens cap (either free bead or riding the wiper lip).
-            let r = abs(a.z);
-            var radius = r * (seed * 0.64 + 1.47) * select(1.0, 0.53, dirty);
-            var smear = vec2<f32>(cos(phase), sin(phase)) * radius * (seed * 0.56 + 0.31);
-            if (attached) {
-                let norm = vec2<f32>(sin(a.y), cos(a.y));
-                let leading = sin(b.x * 194.0 + a.y) * 0.0035 + 0.010 + seed * 0.0065
-                    + sin(b.x * 52.0 - a.y * 0.65) * 0.0034;
-                centre = norm * b.x + tangent_vec(norm) * b.y * leading;
-                radius = r * 1.19 + 0.00082;
-                smear = tangent_vec(norm) * (seed * 0.008 + 0.002);
-                opacity *= select(0.53, 0.0, b.y == 0.0);
-            } else {
-                centre = a.xy;
-                let swept_zone = 1.0 - smoothstep(0.54, 0.71, length(a.xy));
-                let spread_wet = smoothstep(1.2, 3.6, c.z) * select(0.79, 0.0, dirty) + 0.21;
-                radius *= swept_zone * spread_wet + 1.03;
-                smear += b.xy * 0.013;
-                opacity *= smoothstep(0.0, 0.042, c.z);
-            }
-            axis = smear / max(length(smear), 0.000001);
-            let blur = low * 0.00076 + 0.00111;
-            let size = sqrt(radius * radius + blur * blur);
-            let leg = length(smear) * 0.5 / size;
-            let ratio = radius / size;
-            opacity *= ratio * ratio;
-            offset = spread * vec2<f32>(leg + 1.56, 1.56) * size;
-            stamp = vec4<f32>(offset / size, leg, select(0.0, 3.0, attached));
+            opacity = 0.0;
         }
-    } else {
-        opacity = 0.0;
+        p_local = centre + axis * offset.x + vec2<f32>(-axis.y, axis.x) * offset.y;
     }
 
-    let p_local = centre + axis * offset.x + vec2<f32>(-axis.y, axis.x) * offset.y;
     let final_xy = select(vec2<f32>(0.0), p_local, opacity > 0.002);
     let local_pos = vec4<f32>(final_xy, 0.0, 1.0);
 
@@ -250,7 +270,10 @@ fn vertex(in: VertexInput) -> VertexOutput {
 @fragment
 fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     let mask = u.params.x;
+    let film_mode = u.params.w;
     let kind = in.stamp.w;
+    let screen_uv = (in.clip_position.xy - view.viewport.xy) / view.viewport.zw;
+
     let seed = in.variation.x;
     let phase = in.variation.y;
     let x = in.stamp.x;
@@ -296,8 +319,87 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
         );
     }
 
+    // Evaluate fwidth(q) strictly in uniform control flow before any non-uniform early return.
     let q = length(local);
     let softness = clamp(fwidth(q) * 0.53 + 0.12, 0.15, 0.85);
+
+    // Polar wiper blade residue/smear wave & leading rubber lip meniscus (rain.cpp:193-253, 801-815).
+    if (abs(kind - 4.0) < 0.5) {
+        let px = in.stamp.x;
+        let py = in.stamp.y;
+        let r = length(vec2<f32>(px, py));
+        if (r < 0.095 || r > 0.701) {
+            discard;
+        }
+        let ang = atan2(px, py);
+        if (ang < -1.30 || ang > 1.25) {
+            discard;
+        }
+        let blade_ang = u.blade_info.x;
+        let blade_side = select(-1.0, 1.0, u.blade_info.y >= 0.0);
+        let blade_spd = clamp(u.blade_info.z, 0.0, 1.0);
+        let silt = clamp(u.blade_info.w, 0.0, 1.0);
+
+        let cell = (r - 0.095) / ((0.701 - 0.095) / 152.0);
+        let lift = 0.5 + 0.5 * sin(cell * 0.42 + 1.3) * cos(cell * 0.19 - 0.7);
+        let nick = 0.5 + 0.5 * sin(cell * 1.95 + 0.4) * sin(cell * 0.83 + 2.1);
+        let gap_val = clamp(0.13 + 0.64 * lift + 0.61 * nick * nick - 0.21, 0.0, 1.0);
+        let wear = 0.17 + 0.23 * (0.5 + 0.5 * sin(cell * 7.13 + 1.9)) + 0.74 * gap_val;
+
+        let behind = (ang - blade_ang) * (-blade_side);
+        let ahead = (ang - blade_ang) * blade_side;
+        let in_wake = smoothstep(-0.006, 0.024, behind) * exp(-max(behind, 0.0) * 1.15);
+        let slow = 0.5 + 0.5 * sin(cell * 0.24 + ang * 3.1);
+        let fast = 0.5 + 0.5 * sin(cell * 0.82 + ang * 8.4 + 1.7 * slow);
+        let streak = wear * (0.28 + 0.72 * smoothstep(0.22, 0.78, 0.55 * slow + 0.45 * fast));
+        let press = clamp(in_wake * streak * (0.35 + 0.65 * blade_spd), 0.0, 1.0);
+        let silt_film = clamp(press * silt * 1.25, 0.0, 0.85);
+
+        let lip_w = 0.011 + 0.014 * blade_spd + 0.006 * gap_val;
+        let lip_d = (ahead - lip_w * 0.65) / max(lip_w * 0.55, 0.004);
+        let lip_wave = exp(-(lip_d * lip_d))
+            * (0.45 + 0.55 * (1.0 - gap_val))
+            * smoothstep(0.02, 0.25, blade_spd);
+        let lip_ripple = 0.65 + 0.35 * sin(cell * 1.65 + blade_ang * 7.0);
+        let lip = clamp(lip_wave * lip_ripple, 0.0, 1.0);
+
+        let film_gain = mix(0.22, 1.0, film_mode);
+        let alpha_beauty = clamp((0.18 * press + 0.42 * silt_film + 0.62 * lip) * film_gain, 0.0, 0.92);
+        let alpha_mask = clamp((0.28 * press + 0.82 * lip) * max(film_gain, 0.45), 0.0, 0.92);
+        let out_a = mix(alpha_beauty, alpha_mask, mask);
+        if (out_a <= 0.002) {
+            discard;
+        }
+
+        let radial_dir = normalize(vec2<f32>(px, py));
+        let tang_dir = vec2<f32>(radial_dir.y, -radial_dir.x) * blade_side;
+        let blur_off = tang_dir * (0.0032 * lip + 0.0014 * press) + radial_dir * (0.0012 * press);
+        let bg_s = textureSampleLevel(
+            view_transmission_texture,
+            view_transmission_sampler,
+            clamp(screen_uv + blur_off, vec2<f32>(0.002), vec2<f32>(0.998)),
+            0.0,
+        ).rgb;
+        let bg_blur = textureSampleLevel(
+            view_transmission_texture,
+            view_transmission_sampler,
+            clamp(screen_uv - blur_off * 1.35, vec2<f32>(0.002), vec2<f32>(0.998)),
+            0.0,
+        ).rgb;
+
+        var beauty_c = mix(bg_s, bg_blur, clamp(0.35 * press + 0.55 * lip, 0.0, 0.85));
+        beauty_c = mix(beauty_c, vec3<f32>(0.46, 0.54, 0.58), clamp(0.06 * press + 0.08 * lip, 0.0, 0.25));
+        let stain = beauty_c * vec3<f32>(0.426, 0.289, 0.178) + vec3<f32>(0.109, 0.065, 0.039);
+        beauty_c = mix(beauty_c, stain, clamp(silt_film * 1.18, 0.0, 0.88));
+        beauty_c += vec3<f32>(0.78, 0.88, 0.94) * (lip * 0.34);
+
+        let cyan_c = vec3<f32>(0.004, 0.023, 0.029) * (press * press * 3.5)
+            + vec3<f32>(0.079, 1.043, 1.24) * (lip * 0.85 + press * 0.16)
+            + vec3<f32>(0.72, 0.61, 0.46) * (lip * 0.22);
+
+        return vec4<f32>(mix(beauty_c, cyan_c, mask), out_a);
+    }
+
     coverage *= 1.0 - smoothstep(boundary - softness, boundary + softness, q);
 
     let k = slope / (sqrt(max(1.0 - q * q, 0.03)) + 0.56);
@@ -327,9 +429,8 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
         smoothstep(0.406, 0.499, max(hit_off.x, hit_off.y)),
         smoothstep(0.43, 0.55, hit.y),
     );
-    let screen_uv = (in.clip_position.xy - view.viewport.xy) / view.viewport.zw;
     let sample_uv = clamp(mix(hit, screen_uv, 0.13), vec2<f32>(0.002), vec2<f32>(0.998));
-    let incident = textureSample(view_transmission_texture, view_transmission_sampler, sample_uv).rgb;
+    let incident = textureSampleLevel(view_transmission_texture, view_transmission_sampler, sample_uv, 0.0).rgb;
     let background = mix(incident, outside, border);
 
     let rim = smoothstep(0.49, 0.95, q);

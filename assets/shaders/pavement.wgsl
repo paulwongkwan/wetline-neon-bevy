@@ -456,12 +456,33 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     let shadow = 1.0 - min((chassis * 0.73 + tyre * 0.38) * u.params.z, 0.95);
     let beauty = (shaded + reflection) * shadow;
 
-    // Road water-film diagnostic pass (pass == 'road').
+    // Road water-film diagnostic pass:
+    //   u.params.y == 1.0 -> Game `pass == 'road'` (pavement-material.ts:252-255)
+    //   u.params.y >= 1.5 -> Film Beat 6b `filmMeter` (reference/src/film.cpp:17-21)
     let level_mask = water * water * 1.48 + pooled * 0.29;
     let cyan = vec3<f32>(0.002, 0.018, 0.026) + vec3<f32>(0.002, 0.83, 1.51) * level_mask;
     let debug_weight = max(max(max(paved, puddle), drain * 0.75), sheen);
-    let debug = mix(beauty * 0.22, cyan + beauty * 0.14, debug_weight);
-    let un_fogged = mix(beauty, debug, u.params.y);
+    let game_debug = mix(beauty * 0.22, cyan + beauty * 0.14, debug_weight);
+
+    let luma_b = dot(beauty, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let mirror_m = clamp(luma_b * 1.31, 0.0, 1.0);
+    let film_val = clamp(water * 1.05 + pooled * 0.35 + drain * 0.25, 0.0, 1.0);
+    let puddle_m = smoothstep(0.49, 0.985, film_val);
+    let tint_m = mix(
+        vec3<f32>(0.005, 0.032, 0.054),
+        vec3<f32>(0.117, 0.887, 1.16),
+        puddle_m * puddle_m,
+    );
+    let mapped_m = tint_m * (0.54 + 0.87 * mirror_m)
+        + vec3<f32>(0.031, 0.184, 0.227) * (mirror_m * film_val);
+    let film_meter_debug = mix(beauty, mapped_m, smoothstep(0.0, 0.28, film_val) * 0.972);
+
+    var un_fogged = beauty;
+    if (u.params.y > 1.5) {
+        un_fogged = mix(beauty, film_meter_debug, clamp(u.params.y - 1.0, 0.0, 1.0));
+    } else if (u.params.y > 0.001) {
+        un_fogged = mix(beauty, game_debug, clamp(u.params.y, 0.0, 1.0));
+    }
 
     let final_rgb = apply_forest_mist(un_fogged, in.world_position);
     return vec4<f32>(final_rgb, 1.0);

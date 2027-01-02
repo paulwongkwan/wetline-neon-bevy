@@ -32,7 +32,9 @@ use bevy::render::{Render, RenderApp, RenderStartup, RenderSystems};
 use bevy::shader::{Shader, ShaderRef};
 use bevy::transform::TransformSystems;
 
-use crate::post_and_passes::{CameraRigState, CameraRigUpdate, HideOnInspection, WorldOnly};
+use crate::post_and_passes::{
+    CameraRigState, CameraRigUpdate, FilmRenderOverride, HideOnInspection, WorldOnly,
+};
 use crate::types::{CarState, GameMode, Quality, ReplayPass, Settings};
 
 // ---------------------------------------------------------------------------
@@ -122,8 +124,10 @@ struct DropFieldSimState {
 
 #[derive(ShaderType, Debug, Clone, Copy)]
 pub struct DropletLensUniform {
-    /// `(mask [0|1], low_quality [0|1], rain_slots, 0.0)`
+    /// `(mask [0|1], low_quality [0|1], rain_slots, film_mode [0|1])`
     pub params: Vec4,
+    /// `(wiper_angle_rad, blade_side [-1|1], blade_speed_norm [0..1], mud_silt [0..1])`
+    pub blade_info: Vec4,
 }
 
 #[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
@@ -357,14 +361,27 @@ fn build_ping_pong_image(images: &mut Assets<Image>) -> Handle<Image> {
 }
 
 fn build_lens_stamps_mesh(stamp_count: u32) -> Mesh {
-    let count = stamp_count as usize;
-    let mut positions = Vec::with_capacity(count * 4);
-    let mut uvs = Vec::with_capacity(count * 4);
-    let mut stamps = Vec::with_capacity(count * 4);
-    let mut indices = Vec::with_capacity(count * 6);
+    // Prepend 1 full-windscreen quad (`stamp_index = 0xFFFFFFFE`) for the polar wiper blade
+    // residue/smear wave & leading meniscus (`rain.cpp:193-253, 801-815`) before droplet stamps.
+    let total_quads = (stamp_count as usize) + 1;
+    let mut positions = Vec::with_capacity(total_quads * 4);
+    let mut uvs = Vec::with_capacity(total_quads * 4);
+    let mut stamps = Vec::with_capacity(total_quads * 4);
+    let mut indices = Vec::with_capacity(total_quads * 6);
+
+    // Quad 0: polar wiper smear & blade lip wave.
+    positions.extend_from_slice(&[
+        [-1.0, -1.0, 0.0],
+        [1.0, -1.0, 0.0],
+        [1.0, 1.0, 0.0],
+        [-1.0, 1.0, 0.0],
+    ]);
+    uvs.extend_from_slice(&[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]);
+    stamps.extend_from_slice(&[0xFFFF_FFFEu32; 4]);
+    indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
 
     for i in 0..stamp_count {
-        let base = i * 4;
+        let base = (i + 1) * 4;
         positions.extend_from_slice(&[
             [-1.0, -1.0, 0.0],
             [1.0, -1.0, 0.0],
@@ -475,6 +492,7 @@ fn setup_windscreen_and_rain(
     let lens_material = lens_mats.add(DropletLensMaterial {
         uniforms: DropletLensUniform {
             params: Vec4::new(0.0, 0.0, FIELD_RAIN as f32, 0.0),
+            blade_info: Vec4::new(0.0, 1.0, 0.0, 0.0),
         },
         state_tex: page0.clone(),
     });
@@ -683,17 +701,17 @@ fn setup_windscreen_and_rain(
         let x = rng.next_f32() * 36.0;
         let y = rng.next_f32() * 18.0;
         let z = rng.next_f32() * 36.0;
-        let h = 0.095 + rng.next_f32() * 0.19;
+        let h = 0.08 + rng.next_f32() * 0.153;
         heads.push(Vec3::new(x, y, z));
         tails.push(Vec3::new(-0.114 * h, h, 0.046 * h));
     }
     let mut rain_mesh = Mesh::new(PrimitiveTopology::LineList, RenderAssetUsages::default());
     rain_mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, vec![[0.0_f32; 3]; 7600]);
+    rain_mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, vec![[1.0_f32, 1.0, 1.0, 0.16]; 7600]);
     let rain_mesh_handle = meshes.add(rain_mesh);
-    // Linear alpha-compensate CSS/Three.js 0.16 opacity over bright overcast fog so streaks
-    // remain crisply visible in racing_bonnet.png without washing out.
+    // Soft alpha 0.16 modulated per-vertex by `smoothstep(1.92, 3.75, dist)` (`weather.ts:29,35`).
     let rain_mat = std_mats.add(StandardMaterial {
-        base_color: Color::srgba_u8(0xd9, 0xe3, 0xe4, 92),
+        base_color: Color::srgb_u8(0xd9, 0xe3, 0xe4),
         unlit: true,
         alpha_mode: AlphaMode::Blend,
         ..default()
@@ -747,7 +765,7 @@ fn setup_windscreen_and_rain(
         dispatched_steps,
         lens_material,
         lens_mesh,
-        last_index_count: (FIELD_SLOTS as usize) * 2 * 6,
+        last_index_count: ((FIELD_SLOTS as usize) * 2 + 1) * 6,
     });
 }
 
@@ -755,12 +773,19 @@ fn setup_windscreen_and_rain(
 // Per-frame windscreen & rain update (`drop-field.ts`, `drop-lenses.ts`, `weather.ts`)
 // ---------------------------------------------------------------------------
 
+#[inline]
+fn smoothstep_f32(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
 fn update_windscreen_and_rain(
     time: Res<Time>,
     mode: Res<State<GameMode>>,
     car_state: Res<CarState>,
     settings: Res<Settings>,
     rig: Res<CameraRigState>,
+    film_override: Option<Res<FilmRenderOverride>>,
     mut sim: ResMut<DropFieldSimState>,
     mut extract: ResMut<DropFieldExtract>,
     mut lens_mats: ResMut<Assets<DropletLensMaterial>>,
@@ -776,9 +801,17 @@ fn update_windscreen_and_rain(
     let is_replay = *mode.get() == GameMode::Replay;
     let is_title = rig.is_title_shot;
     let is_mask = rig.effective_pass == ReplayPass::Droplets;
+    let hide_glass = is_film
+        && film_override
+            .as_deref()
+            .is_some_and(|o| o.hide_windscreen_and_wiper);
+    let hide_rain = is_film
+        && film_override
+            .as_deref()
+            .is_some_and(|o| o.hide_rain_volume);
     // Enable live windscreen glass, droplets, and wiper on BOTH onboard gameplay/replay
-    // AND every road beat in Film mode (Beats 1, 4, 6a, 6b, 7 — hidden only in studio Orbit).
-    let is_onboard = rig.active_shot == "onboard" || (is_film && !rig.is_orbit);
+    // AND onboard Film road beats (hidden on macro/exterior/studio views via FilmRenderOverride).
+    let is_onboard = (rig.active_shot == "onboard" || (is_film && !rig.is_orbit)) && !hide_glass;
 
     // Sync windscreen root to vehicle body + local glass plane transform.
     let local_glass = Transform::from_xyz(0.075, 0.895, -0.88)
@@ -839,6 +872,9 @@ fn update_windscreen_and_rain(
         || sim_time > sim.old_time + 0.3
         || rain_slots != sim.rain_slots;
 
+    let mut blade_side_for_smear: f32 = 1.0;
+    let mut blade_speed_for_smear: f32 = 0.0;
+
     if !gpu_ready {
         // Keep extract pointed at valid pages so RenderApp marks compute_ready=true once compiled.
         extract.should_step = false;
@@ -850,8 +886,8 @@ fn update_windscreen_and_rain(
             sim.rain_head = 0;
             sim.soil_head = 0;
             sim.mud_carry = 0.0;
-            let seed_drops = if is_film { 3600.0 } else { 2520.0 };
-            sim.rain_carry = seed_drops * (rain_slots as f64) / (FIELD_RAIN as f64);
+            // Exact `drop-field.ts:288` initial droplet seed (2520 scaled by active budget).
+            sim.rain_carry = 2520.0 * (rain_slots as f64) / (FIELD_RAIN as f64);
             sim.old_angle = s.wiper_angle;
             sim.old_time = sim_time;
             sim.old_mud = s.mud;
@@ -869,6 +905,15 @@ fn update_windscreen_and_rain(
                 (flux + 5100.0 * s.puddle) * eff_dt * (rain_slots as f64) / (FIELD_RAIN as f64);
             sim.mud_carry += (s.mud - sim.old_mud).max(0.0) * 30.0;
 
+            // Exact `rain.cpp:113-132` two-pulse slurry mud splash bursts during 10.35..10.59s.
+            if is_film && (10.35..10.59).contains(&sim_time) {
+                let q = (sim_time - 10.35) / 0.24;
+                let p1 = (-((q - 0.11) * 8.0).powi(2)).exp();
+                let p2 = 0.56 * (-((q - 0.64) * 10.0).powi(2)).exp();
+                let bursts = (1.0 + 8.0 * (p1 + p2)) * (eff_dt * 90.0).clamp(0.5, 4.0);
+                sim.mud_carry += bursts;
+            }
+
             let rain = (sim.rain_carry.floor() as u32).min(rain_slots);
             let mud = ((sim.mud_carry.floor() as u32) * 16).min(FIELD_SILT);
             sim.rain_carry -= rain as f64;
@@ -882,6 +927,10 @@ fn update_windscreen_and_rain(
             } else {
                 0.0_f32
             };
+            if delta.abs() > 1e-5 {
+                blade_side_for_smear = side;
+                blade_speed_for_smear = ((delta.abs() / eff_dt.max(1e-4)) / 6.16).clamp(0.0, 1.0) as f32;
+            }
 
             let uniforms = DropFieldUniforms {
                 spawn: Vec4::new(
@@ -905,7 +954,13 @@ fn update_windscreen_and_rain(
                 event: Vec4::new(
                     if reset { 1.0 } else { 0.0 },
                     ((sim_time * 1000.0).round() * 17.0) as f32,
-                    if s.d < 0.0 { -1.0 } else { 1.0 },
+                    if is_film && (10.35..10.59).contains(&sim_time) {
+                        1.0
+                    } else if s.d < 0.0 {
+                        -1.0
+                    } else {
+                        1.0
+                    },
                     s.puddle as f32,
                 ),
                 budget: Vec4::new(rain_slots as f32, 0.0, 0.0, 0.0),
@@ -927,25 +982,45 @@ fn update_windscreen_and_rain(
         }
     }
 
-    // Update DropletLensMaterial active ping-pong texture and diagnostic mask uniform.
+    // Analytical `rain.cpp:98` wiper velocity fallback for single jumped Film frames (e.g. f0085/f1260)
+    // so the polar blade residue/smear wave & meniscus always match the true sweep direction & speed.
+    if blade_speed_for_smear <= 0.001 && is_film {
+        let omega = std::f64::consts::TAU / 1.3;
+        let d_ang = -1.275 * omega * (omega * sim_time + 0.45).sin();
+        blade_side_for_smear = if d_ang >= 0.0 { 1.0 } else { -1.0 };
+        blade_speed_for_smear = (d_ang.abs() / (1.275 * omega)).clamp(0.0, 1.0) as f32;
+    }
+
+    // Update DropletLensMaterial active ping-pong texture, polar smear blade info, and mask uniform.
     if let Some(mut mat) = lens_mats.get_mut(&sim.lens_material) {
+        let mud_silt = if is_film && sim_time >= 10.35 && sim_time < 12.6 {
+            ((12.6 - sim_time) / 2.25).clamp(0.0, 1.0) as f32 * 0.72 + (s.mud as f32).clamp(0.0, 1.0) * 0.28
+        } else {
+            (s.mud as f32).clamp(0.0, 1.0)
+        };
         mat.uniforms.params = Vec4::new(
             if is_mask { 1.0 } else { 0.0 },
             if settings.quality == Quality::Low { 1.0 } else { 0.0 },
             sim.rain_slots as f32,
-            0.0,
+            if is_film { 1.0 } else { 0.0 },
+        );
+        mat.uniforms.blade_info = Vec4::new(
+            s.wiper_angle as f32,
+            blade_side_for_smear,
+            blade_speed_for_smear,
+            mud_silt,
         );
         mat.state_tex = sim.pages[sim.page].clone();
     }
 
-    // Keep index buffer sized to active `(rain_slots + SILT) * 2` quads.
-    let active_stamps = (sim.rain_slots + FIELD_SILT) * 2;
-    let active_indices = (active_stamps as usize) * 6;
+    // Keep index buffer sized to `1 (polar smear quad) + (rain_slots + SILT) * 2` quads.
+    let active_quads = (sim.rain_slots + FIELD_SILT) * 2 + 1;
+    let active_indices = (active_quads as usize) * 6;
     if active_indices != sim.last_index_count {
         sim.last_index_count = active_indices;
         if let Some(mut mesh) = meshes.get_mut(&sim.lens_mesh) {
             let mut ids = Vec::with_capacity(active_indices);
-            for i in 0..active_stamps {
+            for i in 0..active_quads {
                 let b = i * 4;
                 ids.extend_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
             }
@@ -955,7 +1030,7 @@ fn update_windscreen_and_rain(
 
     // Update falling Rain streaks volume around the camera (`weather.ts::Rain`).
     if let Ok((mut rain, mut rain_tf, mut rain_vis)) = rain_q.single_mut() {
-        let visible = !rig.is_orbit && !rig.is_diagnostics;
+        let visible = !rig.is_orbit && !rig.is_diagnostics && !hide_rain;
         *rain_vis = if visible {
             Visibility::Inherited
         } else {
@@ -987,24 +1062,38 @@ fn update_windscreen_and_rain(
             };
 
             let mut verts = Vec::with_capacity(streak_count * 2);
+            let mut colors = Vec::with_capacity(streak_count * 2);
             for i in 0..streak_count {
                 let raw = (rain.heads[i] + phase) / size;
                 let wrapped = (raw - raw.floor() - Vec3::splat(0.5)) * size;
-                // Clip streaks inside the cockpit cage (`smoothstep(1.92, 3.75, dist)`).
-                if wrapped.length_squared() < 1.92 * 1.92 {
+                let dist = wrapped.length();
+                // Exact `weather.ts:35` smooth near clip (`smoothstep(1.92, 3.75, dist) * 0.16`).
+                if dist < 1.92 {
+                    continue;
+                }
+                let near_fade = smoothstep_f32(1.92, 3.75, dist);
+                let far_fade = 1.0 - smoothstep_f32(16.0, 22.0, dist);
+                let alpha = 0.16 * near_fade * far_fade;
+                if alpha <= 0.002 {
                     continue;
                 }
                 let tail = rain.tails[i];
                 let end = wrapped + tail + movement * tail.y;
                 verts.push(wrapped.to_array());
                 verts.push(end.to_array());
+                let c = [1.0_f32, 1.0, 1.0, alpha];
+                colors.push(c);
+                colors.push(c);
             }
             if verts.is_empty() {
                 verts.push([0.0, 0.0, 0.0]);
                 verts.push([0.0, 0.0, 0.0]);
+                colors.push([1.0, 1.0, 1.0, 0.0]);
+                colors.push([1.0, 1.0, 1.0, 0.0]);
             }
             if let Some(mut mesh) = meshes.get_mut(&rain.mesh) {
                 mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, verts);
+                mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
             }
         }
     }

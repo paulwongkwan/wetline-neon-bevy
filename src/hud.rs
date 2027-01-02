@@ -45,7 +45,7 @@ const COL_METER_TRACK: Color = Color::srgb(70.0 / 255.0, 80.0 / 255.0, 87.0 / 25
 
 const WIPE_MODES: [&str; 3] = ["OFF", "INTERMITTENT", "FAST"];
 const FILM_BEAT_LABELS: [&str; 7] = [
-    "Onboard", "Card", "Sweep", "Hairpin", "Chassis", "Rebuild", "Crest",
+    "Onboard", "Peel", "Pull-back", "Macro", "Chassis", "Rebuild", "Crest",
 ];
 const INTRO_W: u32 = 1280;
 const INTRO_H: u32 = 720;
@@ -138,6 +138,11 @@ impl HudAssets {
 }
 
 /// Live runtime state for pace-note hints, split banners, and callouts (`hud.ts` fields).
+/// Exact playback clock (seconds) of the currently displayed `assets/media/launch.mp4` frame.
+/// Read by `audio.rs` so procedural intro sound locks 1:1 to decoded video frames.
+#[derive(Resource, Debug, Clone, Copy, Default)]
+pub struct IntroVideoClock(pub f32);
+
 #[derive(Resource, Default)]
 struct HudRuntime {
     last_note: String,
@@ -151,6 +156,7 @@ struct HudRuntime {
     lesson: &'static str,
     last_epoch: u64,
     last_lights: u8,
+    active_slider: Option<SliderKind>,
 }
 
 /// Background ffmpeg decoder pipe for `GameMode::Intro` (`assets/media/launch.mp4`).
@@ -163,6 +169,7 @@ struct IntroPlayer {
     last_frame_at: f64,
     got_frame: bool,
     frame_accum: f64,
+    frames_decoded: u32,
 }
 
 impl IntroPlayer {
@@ -188,7 +195,7 @@ struct HudButton {
     group_active: bool,
 }
 
-#[derive(Component, Clone, Copy)]
+#[derive(Component, Clone, Copy, PartialEq, Eq)]
 enum SliderKind {
     Volume,
     Sensitivity,
@@ -205,6 +212,9 @@ struct SliderThumb(SliderKind);
 
 #[derive(Component)]
 struct SliderValueText(SliderKind);
+
+#[derive(Component, Clone, Copy)]
+struct SettingsFocusRow(usize);
 
 #[derive(Component)]
 struct QualityBtn(Quality);
@@ -338,6 +348,7 @@ impl Plugin for HudPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<HudRuntime>()
             .init_resource::<IntroPlayer>()
+            .init_resource::<IntroVideoClock>()
             .add_systems(Startup, (load_hud_assets_system, spawn_all_screens_system).chain())
             .add_systems(
                 Update,
@@ -1201,9 +1212,12 @@ fn spawn_slider_row(
     label: &str,
     kind: SliderKind,
     init_text: &str,
+    focus_idx: usize,
 ) {
     parent
         .spawn((
+            SettingsFocusRow(focus_idx),
+            Outline::new(Val::Px(2.0), Val::Px(2.0), Color::NONE),
             Node {
                 min_height: Val::Px(64.0),
                 align_items: AlignItems::Center,
@@ -2361,6 +2375,8 @@ fn spawn_settings_screen(commands: &mut Commands, a: &HudAssets) {
                     .with_children(|opts| {
                         // Quality group
                         opts.spawn((
+                            SettingsFocusRow(0),
+                            Outline::new(Val::Px(2.0), Val::Px(2.0), Color::NONE),
                             Node {
                                 min_height: Val::Px(64.0),
                                 align_items: AlignItems::Center,
@@ -2417,12 +2433,14 @@ fn spawn_settings_screen(commands: &mut Commands, a: &HudAssets) {
                             });
                         });
 
-                        spawn_slider_row(opts, a, "Volume", SliderKind::Volume, "75%");
-                        spawn_slider_row(opts, a, "Steering sensitivity", SliderKind::Sensitivity, "100%");
-                        spawn_slider_row(opts, a, "Field of view", SliderKind::Fov, "74°");
+                        spawn_slider_row(opts, a, "Volume", SliderKind::Volume, "75%", 1);
+                        spawn_slider_row(opts, a, "Steering sensitivity", SliderKind::Sensitivity, "100%", 2);
+                        spawn_slider_row(opts, a, "Field of view", SliderKind::Fov, "74°", 3);
 
                         // Transmission group
                         opts.spawn((
+                            SettingsFocusRow(4),
+                            Outline::new(Val::Px(2.0), Val::Px(2.0), Color::NONE),
                             Node {
                                 min_height: Val::Px(64.0),
                                 align_items: AlignItems::Center,
@@ -2477,20 +2495,24 @@ fn spawn_settings_screen(commands: &mut Commands, a: &HudAssets) {
                     });
 
                 panel
-                    .spawn(btn_bundle(
-                        UiAction::BackFromSubmenu,
-                        false,
-                        Node {
-                            margin: UiRect::top(Val::Px(28.8)),
-                            min_width: Val::Px(144.0),
-                            min_height: Val::Px(48.0),
-                            align_self: AlignSelf::FlexStart,
-                            justify_content: JustifyContent::Center,
-                            align_items: AlignItems::Center,
-                            padding: UiRect::axes(Val::Px(20.0), Val::Px(8.0)),
-                            border: UiRect::all(Val::Px(1.0)),
-                            ..default()
-                        },
+                    .spawn((
+                        SettingsFocusRow(5),
+                        Outline::new(Val::Px(2.0), Val::Px(2.0), Color::NONE),
+                        btn_bundle(
+                            UiAction::BackFromSubmenu,
+                            false,
+                            Node {
+                                margin: UiRect::top(Val::Px(28.8)),
+                                min_width: Val::Px(144.0),
+                                min_height: Val::Px(48.0),
+                                align_self: AlignSelf::FlexStart,
+                                justify_content: JustifyContent::Center,
+                                align_items: AlignItems::Center,
+                                padding: UiRect::axes(Val::Px(20.0), Val::Px(8.0)),
+                                border: UiRect::all(Val::Px(1.0)),
+                                ..default()
+                            },
+                        ),
                     ))
                     .with_child((Text::new("←  Back"), a.text_sans_bold(14.9), TextColor(COL_PAPER)));
             });
@@ -3352,14 +3374,27 @@ fn handle_hud_buttons_system(
 #[allow(deprecated)]
 fn handle_sliders_system(
     mouse: Res<ButtonInput<MouseButton>>,
+    mut rt: ResMut<HudRuntime>,
     mut ui: ResMut<UiControlState>,
     sliders: Query<(&SliderKind, &Interaction, &RelativeCursorPosition)>,
 ) {
     if !mouse.pressed(MouseButton::Left) {
+        rt.active_slider = None;
         return;
     }
-    for (kind, interaction, rel) in &sliders {
-        if *interaction != Interaction::Pressed && *interaction != Interaction::Hovered {
+    if rt.active_slider.is_none() && mouse.just_pressed(MouseButton::Left) {
+        for (kind, interaction, _) in &sliders {
+            if *interaction == Interaction::Pressed || *interaction == Interaction::Hovered {
+                rt.active_slider = Some(*kind);
+                break;
+            }
+        }
+    }
+    let Some(active) = rt.active_slider else {
+        return;
+    };
+    for (kind, _, rel) in &sliders {
+        if *kind != active {
             continue;
         }
         let Some(pos) = rel.normalized else { continue };
@@ -3474,6 +3509,7 @@ fn update_intro_video_system(
     assets: Res<HudAssets>,
     mut images: ResMut<Assets<Image>>,
     mut player: ResMut<IntroPlayer>,
+    mut intro_clock: ResMut<IntroVideoClock>,
     mut ui: ResMut<UiControlState>,
     mut skip_key: Query<&mut Text, With<IntroSkipKeyText>>,
 ) {
@@ -3481,6 +3517,7 @@ fn update_intro_video_system(
         if player.active {
             player.stop();
         }
+        intro_clock.0 = 0.0;
         return;
     }
 
@@ -3497,6 +3534,8 @@ fn update_intro_video_system(
         player.last_frame_at = 0.0;
         player.got_frame = false;
         player.frame_accum = 0.0;
+        player.frames_decoded = 0;
+        intro_clock.0 = 0.0;
 
         let vf = format!(
             "scale={INTRO_W}:{INTRO_H}:force_original_aspect_ratio=decrease,pad={INTRO_W}:{INTRO_H}:(ow-iw)/2:(oh-ih)/2:color=#0c1215"
@@ -3577,9 +3616,11 @@ fn update_intro_video_system(
         }
     }
     if let Some(bytes) = new_frame {
-        player.frame_accum = 0.0;
+        player.frame_accum = (player.frame_accum - 1.0 / 24.0).clamp(0.0, 2.0 / 24.0);
         player.got_frame = true;
         player.last_frame_at = player.elapsed;
+        player.frames_decoded += 1;
+        intro_clock.0 = player.frames_decoded as f32 / 24.0;
         if let Some(mut img) = images.get_mut(&assets.intro_tex) {
             img.data = Some(bytes);
         }
@@ -4057,14 +4098,23 @@ fn update_racing_hud_hints_system(
 fn update_settings_controls_system(
     mode: Res<State<GameMode>>,
     settings: Res<Settings>,
+    ui: Res<UiControlState>,
     mut q_quality: Query<(&QualityBtn, &mut HudButton, &mut BackgroundColor, &Children)>,
     mut q_auto: Query<(&AutoBtn, &mut HudButton, &mut BackgroundColor, &Children), Without<QualityBtn>>,
     mut q_text_col: Query<&mut TextColor>,
     mut q_sfill: Query<(&SliderFill, &mut Node)>,
     mut q_sthumb: Query<(&SliderThumb, &mut Node), Without<SliderFill>>,
     mut q_sval: Query<(&SliderValueText, &mut Text)>,
+    mut q_focus: Query<(&SettingsFocusRow, &mut Outline)>,
 ) {
     if *mode.get() == GameMode::Settings {
+        for (row, mut outline) in &mut q_focus {
+            outline.color = if ui.focus_index == Some(row.0) {
+                COL_AMBER
+            } else {
+                Color::NONE
+            };
+        }
         for (qb, mut btn, mut bg, children) in &mut q_quality {
             let active = qb.0 == settings.quality;
             btn.group_active = active;

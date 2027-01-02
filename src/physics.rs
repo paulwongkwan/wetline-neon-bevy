@@ -8,9 +8,9 @@ use std::f64::consts::PI;
 
 use crate::stage::Stage;
 use crate::types::{
-    BestTime, CameraView, CaptureConfig, CarState, GameMode, InputState, ReplayPass,
-    ReplaySnapshotInfo, RoadPoint, SessionState, Settings, SnapshotData, SurfaceSample,
-    ViewStatsSnapshot, WheelState, PHYSICS_DT, REPLAY_CAPTURE_TICKS, WIPER_PARK_ANGLE,
+    BestTime, CameraView, CaptureConfig, CarState, GameMode, InputState, LAUNCH_DELAY_SECS,
+    ReplayPass, ReplaySnapshotInfo, RoadPoint, SessionState, Settings, SnapshotData,
+    SurfaceSample, ViewStatsSnapshot, WheelState, PHYSICS_DT, REPLAY_CAPTURE_TICKS,
 };
 
 const DT: f64 = PHYSICS_DT; // 1.0 / 240.0
@@ -89,6 +89,13 @@ pub struct GateHit {
     pub x: f64,
     pub z: f64,
     pub radius: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct LookaheadPoint {
+    #[serde(flatten)]
+    pub point: RoadPoint,
+    pub recommended: f64,
 }
 
 /// Build the 11 timing arch support masts matching `physics.ts::timingSupports`.
@@ -416,7 +423,6 @@ impl Simulation {
         c.slip = 0.0;
         c.offroad = 0.0;
         c.load = 1.0;
-        c.wiper_angle = WIPER_PARK_ANGLE;
         self.next_excursion = 0.5;
         self.roll_rate = 0.0;
         self.pitch_rate = 0.0;
@@ -844,12 +850,15 @@ impl Simulation {
         settings: &Settings,
         view: ViewStatsSnapshot,
     ) -> SnapshotData {
-        let gates = stage
-            .props
-            .iter()
-            .filter(|p| p.kind == crate::types::PropKind::Gate)
-            .map(|p| p.point)
-            .collect();
+        let gates = [
+            stage.splits[0],
+            stage.splits[1],
+            stage.length,
+            stage.stop,
+        ]
+        .into_iter()
+        .map(|s| stage.point(s, 0.0))
+        .collect();
         SnapshotData {
             mode: mode.as_str().to_string(),
             camera: camera.as_str().to_string(),
@@ -874,6 +883,20 @@ impl Simulation {
         }
     }
 
+    /// 81-point lookahead curve matching `main.ts:348-353`.
+    pub fn lookahead(&self, stage: &Stage) -> Vec<LookaheadPoint> {
+        let s = self.state.s;
+        (0..81)
+            .map(|i| {
+                let ahead = (s + 2.0 * i as f64).min(stage.max);
+                LookaheadPoint {
+                    point: stage.point(ahead, 0.0),
+                    recommended: stage.speed(ahead),
+                }
+            })
+            .collect()
+    }
+
     pub fn snapshot_json(
         &self,
         stage: &Stage,
@@ -886,9 +909,16 @@ impl Simulation {
         settings: &Settings,
         view: ViewStatsSnapshot,
     ) -> Result<String, serde_json::Error> {
-        serde_json::to_string_pretty(&self.build_snapshot(
+        let mut value = serde_json::to_value(self.build_snapshot(
             stage, mode, camera, pass, session, best, input, settings, view,
-        ))
+        ))?;
+        if let serde_json::Value::Object(ref mut map) = value {
+            map.insert(
+                "lookahead".to_string(),
+                serde_json::to_value(self.lookahead(stage))?,
+            );
+        }
+        serde_json::to_string_pretty(&value)
     }
 }
 
@@ -910,6 +940,7 @@ fn init_physics(
     commands.insert_resource(sim);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn step_physics(
     time: Res<Time>,
     mode: Res<State<GameMode>>,
@@ -920,23 +951,56 @@ fn step_physics(
     mut car_state: ResMut<CarState>,
     mut session: ResMut<SessionState>,
     capture: Res<CaptureConfig>,
-    mut best: ResMut<BestTime>,
+    ui: Option<Res<crate::input::UiControlState>>,
+    mut last_reset_epoch: Local<u64>,
+    mut last_mode: Local<Option<GameMode>>,
 ) {
     // When inspecting a loaded snapshot pose, keep CarState frozen.
     if capture.load_snapshot.is_some() {
         return;
     }
 
+    let current_mode = *mode.get();
+    let prev_mode = *last_mode;
+    *last_mode = Some(current_mode);
+
+    // Handle stage restart / main-menu reset signal from `input.rs`.
+    if let Some(ui_state) = ui.as_deref()
+        && ui_state.stage_reset_epoch != *last_reset_epoch
+    {
+        *last_reset_epoch = ui_state.stage_reset_epoch;
+        sim.reset(&stage);
+        *car_state = sim.state.clone();
+        session.replay_cursor = 0.0;
+        session.replay_playing = false;
+        session.replay_duration = 0.0;
+        if session.countdown > 0.0 {
+            session.countdown = LAUNCH_DELAY_SECS;
+            session.lights = 1;
+        } else {
+            session.lights = 0;
+        }
+        return;
+    }
+
+    // Leaving Replay back to Results must restore the real finished CarState,
+    // not whatever mid-stage frame the user scrubbed to.
+    if prev_mode == Some(GameMode::Replay) && current_mode == GameMode::Results {
+        *car_state = sim.state.clone();
+        return;
+    }
+
     let dt = time.delta_secs_f64().clamp(0.0, 0.1);
-    match mode.get() {
+    match current_mode {
         GameMode::Countdown => {
             let held = dt.min(session.countdown.max(0.0));
             sim.advance(held, &input, true, &stage);
             session.countdown -= held;
-            session.lights = if session.countdown <= 0.0 {
-                6
+            session.lights = if session.countdown > 0.0 {
+                (1.0 + ((LAUNCH_DELAY_SECS - session.countdown) * 5.0 / LAUNCH_DELAY_SECS).floor())
+                    .clamp(1.0, 5.0) as u8
             } else {
-                ((3.0 - session.countdown) * 5.0 / 3.0).ceil().clamp(1.0, 5.0) as u8
+                6
             };
             if session.countdown <= 0.0 {
                 session.countdown = 0.0;
@@ -959,11 +1023,8 @@ fn step_physics(
             input.reset = false;
             *car_state = sim.state.clone();
             session.replay_duration = sim.duration();
+            session.lights = if sim.state.clock < 1.0 { 6 } else { 0 };
             if sim.state.stopped {
-                let score = sim.state.finish;
-                if best.seconds.map_or(true, |b| score < b) {
-                    best.seconds = Some(score);
-                }
                 next_mode.set(GameMode::Results);
             }
         }
@@ -977,6 +1038,15 @@ fn step_physics(
                 }
             }
             *car_state = sim.replay_at(session.replay_cursor);
+            let to_launch = LAUNCH_DELAY_SECS - car_state.time;
+            session.lights = if to_launch > 0.0 {
+                (1.0 + ((LAUNCH_DELAY_SECS - to_launch) * 5.0 / LAUNCH_DELAY_SECS).floor())
+                    .clamp(1.0, 5.0) as u8
+            } else if car_state.clock < 1.0 {
+                6
+            } else {
+                0
+            };
         }
         _ => {}
     }
@@ -1188,5 +1258,74 @@ mod tests {
             }
         }
         assert_eq!(sample_idx, samples.len());
+    }
+
+    #[test]
+    fn recovery_preserves_wiper_and_snapshot_matches_main_ts() {
+        let stage = Stage::new();
+        let mut sim = Simulation::new(&stage, false);
+        let mut input = InputState::default();
+        input.throttle = 1.0;
+        input.wiper = 2;
+        for _ in 0..120 {
+            sim.advance(DT, &input, false, &stage);
+        }
+        let wiper_before = sim.state.wiper_angle;
+        assert!(
+            (wiper_before - crate::types::WIPER_PARK_ANGLE).abs() > 0.05,
+            "wiper should be mid-sweep before reset"
+        );
+        input.reset = true;
+        sim.advance(DT, &input, false, &stage);
+        assert_eq!(sim.state.resets, 1);
+        assert!(
+            (sim.state.wiper_angle - wiper_before).abs() < 0.02,
+            "place() recovery must not snap wiper_angle to park"
+        );
+
+        let snap = sim.build_snapshot(
+            &stage,
+            GameMode::Racing,
+            CameraView::Onboard,
+            ReplayPass::Regular,
+            &SessionState::default(),
+            &BestTime::default(),
+            &InputState::default(),
+            &Settings::default(),
+            ViewStatsSnapshot::default(),
+        );
+        let gate_s: Vec<f64> = snap.gates.iter().map(|g| g.s).collect();
+        assert_eq!(gate_s, vec![1310.0, 2530.0, 3780.0, 3870.0]);
+
+        let json_val: Value = serde_json::from_str(
+            &sim.snapshot_json(
+                &stage,
+                GameMode::Racing,
+                CameraView::Onboard,
+                ReplayPass::Regular,
+                &SessionState::default(),
+                &BestTime::default(),
+                &InputState::default(),
+                &Settings::default(),
+                ViewStatsSnapshot::default(),
+            )
+            .expect("snapshot_json serializes"),
+        )
+        .expect("valid JSON");
+        let la = json_val["lookahead"].as_array().expect("lookahead array");
+        assert_eq!(la.len(), 81);
+        assert_close(la[0]["s"].as_f64().unwrap(), sim.state.s, 1e-9, "lookahead[0].s");
+        assert_close(
+            la[80]["s"].as_f64().unwrap(),
+            (sim.state.s + 160.0).min(stage.max),
+            1e-9,
+            "lookahead[80].s",
+        );
+
+        sim.reset(&stage);
+        assert_eq!(sim.state.time, 0.0);
+        assert_eq!(sim.state.clock, 0.0);
+        assert_eq!(sim.state.resets, 0);
+        assert_eq!(sim.replay_frames().len(), 1);
     }
 }

@@ -3,11 +3,12 @@
 //! tiled bark, projected needle crowns, `outsideCabin` clipping, `forestMist`, and inspection passes.
 //! Reference: `reference/game/src/view/{forest,foliage-layout,foliage-surfaces,scenery,mist,inspection}.ts`
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::f32::consts::PI;
 
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::visibility::{NoFrustumCulling, RenderLayers};
+use bevy::camera::CameraProjection;
 use bevy::gltf::{Gltf, GltfMaterial, GltfMesh};
 use bevy::image::{ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor};
 use bevy::light::NotShadowCaster;
@@ -15,13 +16,14 @@ use bevy::mesh::{Indices, MeshVertexAttribute, MeshVertexBufferLayoutRef, Primit
 use bevy::pbr::{MaterialPipeline, MaterialPipelineKey, MaterialPlugin};
 use bevy::prelude::*;
 use bevy::render::render_resource::{
-    AsBindGroup, PolygonMode, RenderPipelineDescriptor, ShaderType,
-    SpecializedMeshPipelineError, VertexFormat,
+    AsBindGroup, DepthBiasState, PolygonMode, RenderPipelineDescriptor, ShaderType,
+    SpecializedMeshPipelineError, TextureFormat, VertexFormat,
 };
 use bevy::shader::ShaderRef;
 
 use crate::baked_light::BakedLight;
-use crate::post_and_passes::MainCamera;
+use crate::car::CarViewOverride;
+use crate::post_and_passes::{CameraRigState, FilmAovMode, MainCamera};
 use crate::types::{CarState, PropKind, Quality, ReplayPass, RoadPoint, Settings};
 
 const STAGE_LEFT_HAIRPIN: f64 = 1150.0;
@@ -106,6 +108,14 @@ impl Material for FoliageMaterial {
         }
     }
 
+    fn enable_prepass() -> bool {
+        false
+    }
+
+    fn enable_shadows() -> bool {
+        false
+    }
+
     fn specialize(
         _pipeline: &MaterialPipeline,
         descriptor: &mut RenderPipelineDescriptor,
@@ -134,12 +144,14 @@ impl Material for FoliageMaterial {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ForestInspectionKey {
     pub wireframe: bool,
+    pub fill_bias: bool,
 }
 
 impl From<&ForestInspectionMaterial> for ForestInspectionKey {
     fn from(m: &ForestInspectionMaterial) -> Self {
         Self {
             wireframe: m.wireframe,
+            fill_bias: m.fill_bias,
         }
     }
 }
@@ -151,6 +163,9 @@ pub struct ForestInspectionUniform {
     pub sky_color: Vec4,
     pub bearing_mode: Vec4,
     pub flags: Vec4,
+    /// Trailing 2 Vec4s matching the 160-byte `InspectionUniform` in `assets/shaders/inspection.wgsl`.
+    pub albedo_color: Vec4,
+    pub surface_params: Vec4,
 }
 
 #[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
@@ -164,6 +179,7 @@ pub struct ForestInspectionMaterial {
     #[texture(2)]
     pub mist_tex: Handle<Image>,
     pub wireframe: bool,
+    pub fill_bias: bool,
 }
 
 impl Material for ForestInspectionMaterial {
@@ -173,6 +189,14 @@ impl Material for ForestInspectionMaterial {
 
     fn fragment_shader() -> ShaderRef {
         ShaderRef::Path("shaders/inspection.wgsl".into())
+    }
+
+    fn enable_prepass() -> bool {
+        false
+    }
+
+    fn enable_shadows() -> bool {
+        false
     }
 
     fn specialize(
@@ -192,6 +216,23 @@ impl Material for ForestInspectionMaterial {
         descriptor.primitive.cull_mode = None;
         if key.bind_group_data.wireframe {
             descriptor.primitive.polygon_mode = PolygonMode::Line;
+            if let Some(ref mut ds) = descriptor.depth_stencil {
+                // Reverse-Z positive slope bias pulls cyan wire edges slightly ahead of the dark fill.
+                ds.bias = DepthBiasState {
+                    constant: 2,
+                    slope_scale: 1.0,
+                    clamp: 0.0,
+                };
+            }
+        } else if key.bind_group_data.fill_bias {
+            if let Some(ref mut ds) = descriptor.depth_stencil {
+                // Match post_and_passes.rs:649 / inspection.ts:43-45 polygonOffset behind wire edges.
+                ds.bias = DepthBiasState {
+                    constant: -4,
+                    slope_scale: -1.5,
+                    clamp: 0.0,
+                };
+            }
         }
         Ok(())
     }
@@ -1920,15 +1961,15 @@ struct FrustumPlanes {
 }
 
 impl FrustumPlanes {
-    fn from_camera(tf: &GlobalTransform, proj: &Projection) -> Option<Self> {
+    fn from_camera(tf: &GlobalTransform, proj: &Projection, cam: &Camera) -> Option<Self> {
         let proj_mat = match proj {
-            #[allow(deprecated)]
-            Projection::Perspective(p) => Mat4::perspective_rh(
-                p.fov,
-                p.aspect_ratio.max(0.1),
-                p.near.max(0.01),
-                p.far.max(1.0),
-            ),
+            Projection::Perspective(p) => {
+                if let Some(sub) = cam.sub_camera_view.as_ref() {
+                    p.get_clip_from_view_for_sub(sub)
+                } else {
+                    p.get_clip_from_view()
+                }
+            }
             _ => return None,
         };
         let vp = proj_mat * tf.to_matrix().inverse();
@@ -2037,6 +2078,7 @@ struct ForestState {
     shade_mesh: Handle<Mesh>,
     shade_buf: DynamicBatchBuf,
     horizon_entity: Entity,
+    wire_fill_entities: Vec<Entity>,
     foliage_mat_handles: Vec<Handle<FoliageMaterial>>,
     inspect_mat_handles: Vec<Handle<ForestInspectionMaterial>>,
     light_applied: bool,
@@ -2044,7 +2086,7 @@ struct ForestState {
     last_fwd: Vec3,
     last_car_pos: Vec3,
     last_quality: Option<Quality>,
-    last_pass: Option<ReplayPass>,
+    last_pass: Option<(ReplayPass, FilmAovMode, bool)>,
 }
 
 fn spawn_foliage_pool(
@@ -2052,23 +2094,38 @@ fn spawn_foliage_pool(
     root: Entity,
     mesh: Handle<Mesh>,
     material: Handle<FoliageMaterial>,
+    fill_material: Handle<ForestInspectionMaterial>,
+    wire_fill_entities: &mut Vec<Entity>,
     capacity: usize,
 ) -> Vec<Entity> {
     let mut out = Vec::with_capacity(capacity);
     commands.entity(root).with_children(|parent| {
         for _ in 0..capacity {
-            out.push(
-                parent
-                    .spawn((
-                        Mesh3d(mesh.clone()),
-                        MeshMaterial3d(material.clone()),
-                        Transform::default(),
-                        Visibility::Hidden,
-                        NotShadowCaster,
-                        NoFrustumCulling,
-                    ))
-                    .id(),
-            );
+            let mut fill_child = Entity::PLACEHOLDER;
+            let e = parent
+                .spawn((
+                    Mesh3d(mesh.clone()),
+                    MeshMaterial3d(material.clone()),
+                    Transform::default(),
+                    Visibility::Hidden,
+                    NotShadowCaster,
+                    NoFrustumCulling,
+                ))
+                .with_children(|p| {
+                    fill_child = p
+                        .spawn((
+                            Mesh3d(mesh.clone()),
+                            MeshMaterial3d(fill_material.clone()),
+                            Transform::IDENTITY,
+                            Visibility::Hidden,
+                            NotShadowCaster,
+                            NoFrustumCulling,
+                        ))
+                        .id();
+                })
+                .id();
+            out.push(e);
+            wire_fill_entities.push(fill_child);
         }
     });
     out
@@ -2098,13 +2155,14 @@ fn fallen_transform(p: &Plant) -> Transform {
         -(p.gx * p.sn + p.gz * p.cs) * p.h,
         -p.cs * p.h,
     );
-    let col_z = Vec3::new(0.0, p.w, 0.0);
     let sx = col_x.length().max(1e-4);
     let sy = col_y.length().max(1e-4);
-    let sz = col_z.length().max(1e-4);
-    let ux = col_x / sx;
-    let uz = col_z / sz;
-    let uy = (col_y / sy - uz * (col_y / sy).dot(uz)).normalize_or_zero();
+    let sz = p.w.max(1e-4);
+    // Preserve col_y verbatim so bank-slope pitch -(gx*sn + gz*cs) is never wiped out.
+    let uy = col_y / sy;
+    let ux_raw = col_x / sx;
+    let ux = (ux_raw - uy * ux_raw.dot(uy)).normalize_or(Vec3::X);
+    let uz = ux.cross(uy).normalize_or(Vec3::Y);
     Transform {
         translation: Vec3::new(p.x, p.y - 0.002, p.z),
         rotation: Quat::from_mat3(&Mat3::from_cols(ux, uy, uz)),
@@ -2145,7 +2203,117 @@ fn setup_forest(mut commands: Commands, asset_server: Res<AssetServer>) {
     });
 }
 
+fn srgb_to_linear_byte(v: u8) -> f32 {
+    let s = v as f32 / 255.0;
+    if s <= 0.04045 {
+        s / 12.92
+    } else {
+        ((s + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn linear_to_srgb_byte(l: f32) -> u8 {
+    let c = l.clamp(0.0, 1.0);
+    let s = if c <= 0.0031308 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    };
+    (s * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+/// Generates a full CPU box-filter mipmap chain (gamma-correct for sRGB formats) so
+/// `textureSampleBias(..., -0.48)` filters cleanly on foliage/bark/horizon textures.
+fn generate_mipmaps(img: &mut Image) {
+    if img.texture_descriptor.mip_level_count > 1 {
+        return;
+    }
+    let fmt = img.texture_descriptor.format;
+    let is_srgb = matches!(fmt, TextureFormat::Rgba8UnormSrgb);
+    if !matches!(fmt, TextureFormat::Rgba8UnormSrgb | TextureFormat::Rgba8Unorm) {
+        return;
+    }
+    let mut w = img.texture_descriptor.size.width;
+    let mut h = img.texture_descriptor.size.height;
+    if w <= 1 && h <= 1 {
+        return;
+    }
+    let Some(base_data) = img.data.take() else {
+        return;
+    };
+    let expected = (w as usize) * (h as usize) * 4;
+    if base_data.len() != expected {
+        img.data = Some(base_data);
+        return;
+    }
+
+    let mut out = base_data;
+    let mut prev_offset = 0usize;
+    let mut levels = 1u32;
+
+    while w > 1 || h > 1 {
+        let nw = (w / 2).max(1);
+        let nh = (h / 2).max(1);
+        let mut next = vec![0u8; (nw as usize) * (nh as usize) * 4];
+        let prev_slice = &out[prev_offset..prev_offset + (w as usize) * (h as usize) * 4];
+        for y in 0..nh {
+            let sy0 = (y * 2).min(h - 1);
+            let sy1 = (y * 2 + 1).min(h - 1);
+            for x in 0..nw {
+                let sx0 = (x * 2).min(w - 1);
+                let sx1 = (x * 2 + 1).min(w - 1);
+                let idxs = [
+                    ((sy0 * w + sx0) * 4) as usize,
+                    ((sy0 * w + sx1) * 4) as usize,
+                    ((sy1 * w + sx0) * 4) as usize,
+                    ((sy1 * w + sx1) * 4) as usize,
+                ];
+                let dst = ((y * nw + x) * 4) as usize;
+                let mut a_sum = 0.0_f32;
+                let mut rgb_sum = [0.0_f32; 3];
+                for &idx in &idxs {
+                    let a = prev_slice[idx + 3] as f32 / 255.0;
+                    a_sum += a;
+                    for c in 0..3 {
+                        let ch = if is_srgb {
+                            srgb_to_linear_byte(prev_slice[idx + c])
+                        } else {
+                            prev_slice[idx + c] as f32 / 255.0
+                        };
+                        // Alpha-weight RGB to avoid dark fringes around transparent foliage edges.
+                        rgb_sum[c] += ch * a;
+                    }
+                }
+                let inv_w = if a_sum > 1e-4 { 1.0 / a_sum } else { 0.0 };
+                let avg_a = a_sum * 0.25;
+                for c in 0..3 {
+                    let val = if a_sum > 1e-4 {
+                        rgb_sum[c] * inv_w
+                    } else {
+                        0.0
+                    };
+                    next[dst + c] = if is_srgb {
+                        linear_to_srgb_byte(val)
+                    } else {
+                        (val * 255.0).round().clamp(0.0, 255.0) as u8
+                    };
+                }
+                next[dst + 3] = (avg_a * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+        prev_offset = out.len();
+        out.extend_from_slice(&next);
+        w = nw;
+        h = nh;
+        levels += 1;
+    }
+
+    img.texture_descriptor.mip_level_count = levels;
+    img.data = Some(out);
+}
+
 fn configure_sampler(img: &mut Image, u: ImageAddressMode, v: ImageAddressMode) {
+    generate_mipmaps(img);
     img.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
         address_mode_u: u,
         address_mode_v: v,
@@ -2173,6 +2341,8 @@ fn finalize_forest(
         && images.contains(&pending.crowns)
         && images.contains(&pending.verge)
         && images.contains(&pending.bark_base)
+        && images.contains(&pending.bark_normal)
+        && images.contains(&pending.bark_orm)
     {
         if let Some(mut img) = images.get_mut(&pending.horizon) {
             configure_sampler(&mut *img, ImageAddressMode::MirrorRepeat, ImageAddressMode::ClampToEdge);
@@ -2184,6 +2354,12 @@ fn finalize_forest(
             configure_sampler(&mut *img, ImageAddressMode::ClampToEdge, ImageAddressMode::ClampToEdge);
         }
         if let Some(mut img) = images.get_mut(&pending.bark_base) {
+            configure_sampler(&mut *img, ImageAddressMode::Repeat, ImageAddressMode::Repeat);
+        }
+        if let Some(mut img) = images.get_mut(&pending.bark_normal) {
+            configure_sampler(&mut *img, ImageAddressMode::Repeat, ImageAddressMode::Repeat);
+        }
+        if let Some(mut img) = images.get_mut(&pending.bark_orm) {
             configure_sampler(&mut *img, ImageAddressMode::Repeat, ImageAddressMode::Repeat);
         }
         pending.samplers_set = true;
@@ -2244,18 +2420,22 @@ fn finalize_forest(
                         mode: f32,
                         cutout_kind: f32,
                         species_col: f32,
-                        wireframe: bool| {
+                        wireframe: bool,
+                        fill_bias: bool| {
         mats.add(ForestInspectionMaterial {
             uniforms: ForestInspectionUniform {
                 inv_body: Mat4::IDENTITY,
                 mist_bounds,
-                sky_color: SKY_LINEAR.extend(if mode < 0.5 { 1.0 } else { 0.0 }),
+                sky_color: SKY_LINEAR.extend(if mode < 0.5 || fill_bias { 1.0 } else { 0.0 }),
                 bearing_mode: Vec4::new(bearing_cs.x, bearing_cs.y, alpha_cutoff, mode),
                 flags: Vec4::new(1.0, 1.0, cutout_kind, species_col),
+                albedo_color: Vec4::new(1.0, 1.0, 1.0, 0.0),
+                surface_params: Vec4::new(0.78, 0.0, 0.0, 0.0),
             },
             cutout_tex,
             mist_tex: mist_tex.clone(),
             wireframe,
+            fill_bias,
         })
     };
 
@@ -2269,14 +2449,17 @@ fn finalize_forest(
         .id();
 
     let mut pools = Vec::with_capacity(5);
+    let mut wire_fill_entities = Vec::new();
+    let mut mipmapped_gltf_imgs: HashSet<AssetId<Image>> = HashSet::new();
     let mut spruce_near_mesh: Option<Mesh> = None;
     let mut spruce_mid_mat: Option<Handle<FoliageMaterial>> = None;
+    let mut spruce_mid_fill: Option<Handle<ForestInspectionMaterial>> = None;
 
     for sp in Species::ALL {
         let near_h = &pending.models[sp as usize * 2].2;
         let far_h = &pending.models[sp as usize * 2 + 1].2;
 
-        let extract = |gltf_h: &Handle<Gltf>, far: bool| -> (Mesh, Handle<Image>) {
+        let mut extract = |gltf_h: &Handle<Gltf>, far: bool| -> (Mesh, Handle<Image>) {
             let gltf = gltfs.get(gltf_h).unwrap();
             let mut found_mesh = None;
             let mut found_tex = None;
@@ -2314,6 +2497,15 @@ fn finalize_forest(
                 mesh.insert_attribute(ATTRIBUTE_PLANT_UV, vec![[0.0_f32, 0.0, 1.0, 1.0]; vlen]);
             }
             let tex = found_tex.unwrap_or_else(|| pending.crowns.clone());
+            if mipmapped_gltf_imgs.insert(tex.id())
+                && let Some(mut img) = images.get_mut(&tex)
+            {
+                configure_sampler(
+                    &mut *img,
+                    ImageAddressMode::ClampToEdge,
+                    ImageAddressMode::ClampToEdge,
+                );
+            }
             (mesh, tex)
         };
 
@@ -2351,13 +2543,38 @@ fn finalize_forest(
             spruce_mid_mat = Some(mid_stock.clone());
         }
 
-        let inspect_clay = make_inspect(&mut inspect_mats, pending.crowns.clone(), na, 0.0, ck, sc, false);
-        let inspect_normals = make_inspect(&mut inspect_mats, pending.crowns.clone(), na, 1.0, ck, sc, false);
-        let inspect_wire = make_inspect(&mut inspect_mats, pending.crowns.clone(), na, 3.0, ck, sc, true);
-        inspect_mat_handles.extend([inspect_clay.clone(), inspect_normals.clone(), inspect_wire.clone()]);
+        let inspect_clay = make_inspect(&mut inspect_mats, pending.crowns.clone(), na, 0.0, ck, sc, false, false);
+        let inspect_normals = make_inspect(&mut inspect_mats, pending.crowns.clone(), na, 1.0, ck, sc, false, false);
+        let inspect_fill = make_inspect(&mut inspect_mats, pending.crowns.clone(), na, 2.0, ck, sc, false, true);
+        let inspect_wire = make_inspect(&mut inspect_mats, pending.crowns.clone(), na, 3.0, ck, sc, true, false);
+        inspect_mat_handles.extend([
+            inspect_clay.clone(),
+            inspect_normals.clone(),
+            inspect_fill.clone(),
+            inspect_wire.clone(),
+        ]);
+        if sp == Species::Spruce {
+            spruce_mid_fill = Some(inspect_fill.clone());
+        }
 
-        let near_entities = spawn_foliage_pool(&mut commands, root, meshes.add(near_mesh), near_stock.clone(), CAP_NEAR);
-        let mid_entities = spawn_foliage_pool(&mut commands, root, meshes.add(mid_mesh), mid_stock.clone(), CAP_MID);
+        let near_entities = spawn_foliage_pool(
+            &mut commands,
+            root,
+            meshes.add(near_mesh),
+            near_stock.clone(),
+            inspect_fill.clone(),
+            &mut wire_fill_entities,
+            CAP_NEAR,
+        );
+        let mid_entities = spawn_foliage_pool(
+            &mut commands,
+            root,
+            meshes.add(mid_mesh),
+            mid_stock.clone(),
+            inspect_fill.clone(),
+            &mut wire_fill_entities,
+            CAP_MID,
+        );
 
         pools.push(SpeciesPool {
             near_entities,
@@ -2386,24 +2603,38 @@ fn finalize_forest(
         root,
         meshes.add(fallen_mesh_raw),
         spruce_mid_mat.unwrap(),
+        spruce_mid_fill.unwrap(),
+        &mut wire_fill_entities,
         CAP_FALLEN,
     );
 
     let canopy_mesh = meshes.add(empty_dynamic_mesh());
     let canopy_stock = make_foliage(&mut foliage_mats, pending.crowns.clone(), 7.0, 0.44, 1.0, false, true, Vec4::ONE);
-    let canopy_clay = make_inspect(&mut inspect_mats, pending.crowns.clone(), 0.44, 0.0, 2.0, 0.0, false);
-    let canopy_normals = make_inspect(&mut inspect_mats, pending.crowns.clone(), 0.44, 1.0, 2.0, 0.0, false);
-    let canopy_wire = make_inspect(&mut inspect_mats, pending.crowns.clone(), 0.44, 3.0, 2.0, 0.0, true);
+    let canopy_clay = make_inspect(&mut inspect_mats, pending.crowns.clone(), 0.44, 0.0, 2.0, 0.0, false, false);
+    let canopy_normals = make_inspect(&mut inspect_mats, pending.crowns.clone(), 0.44, 1.0, 2.0, 0.0, false, false);
+    let canopy_fill = make_inspect(&mut inspect_mats, pending.crowns.clone(), 0.44, 2.0, 2.0, 0.0, false, true);
+    let canopy_wire = make_inspect(&mut inspect_mats, pending.crowns.clone(), 0.44, 3.0, 2.0, 0.0, true, false);
     foliage_mat_handles.push(canopy_stock.clone());
-    inspect_mat_handles.extend([canopy_clay.clone(), canopy_normals.clone(), canopy_wire.clone()]);
+    inspect_mat_handles.extend([
+        canopy_clay.clone(),
+        canopy_normals.clone(),
+        canopy_fill.clone(),
+        canopy_wire.clone(),
+    ]);
 
     let ferns_mesh = meshes.add(empty_dynamic_mesh());
     let ferns_stock = make_foliage(&mut foliage_mats, pending.verge.clone(), 8.0, 0.46, 1.0, false, true, Vec4::ONE);
-    let ferns_clay = make_inspect(&mut inspect_mats, pending.verge.clone(), 0.46, 0.0, 3.0, 0.0, false);
-    let ferns_normals = make_inspect(&mut inspect_mats, pending.verge.clone(), 0.46, 1.0, 3.0, 0.0, false);
-    let ferns_wire = make_inspect(&mut inspect_mats, pending.verge.clone(), 0.46, 3.0, 3.0, 0.0, true);
+    let ferns_clay = make_inspect(&mut inspect_mats, pending.verge.clone(), 0.46, 0.0, 3.0, 0.0, false, false);
+    let ferns_normals = make_inspect(&mut inspect_mats, pending.verge.clone(), 0.46, 1.0, 3.0, 0.0, false, false);
+    let ferns_fill = make_inspect(&mut inspect_mats, pending.verge.clone(), 0.46, 2.0, 3.0, 0.0, false, true);
+    let ferns_wire = make_inspect(&mut inspect_mats, pending.verge.clone(), 0.46, 3.0, 3.0, 0.0, true, false);
     foliage_mat_handles.push(ferns_stock.clone());
-    inspect_mat_handles.extend([ferns_clay.clone(), ferns_normals.clone(), ferns_wire.clone()]);
+    inspect_mat_handles.extend([
+        ferns_clay.clone(),
+        ferns_normals.clone(),
+        ferns_fill.clone(),
+        ferns_wire.clone(),
+    ]);
 
     let shade_mesh = meshes.add(empty_dynamic_mesh());
     let shade_mat = make_foliage(&mut foliage_mats, pending.crowns.clone(), 9.0, 0.0, 0.0, true, false, Vec4::ONE);
@@ -2422,6 +2653,7 @@ fn finalize_forest(
     let mut horizon_entity = Entity::PLACEHOLDER;
 
     commands.entity(root).with_children(|parent| {
+        let mut canopy_fill_child = Entity::PLACEHOLDER;
         canopy_entity = parent
             .spawn((
                 Name::new("SS4 • spruce and birch sprays"),
@@ -2433,7 +2665,22 @@ fn finalize_forest(
                 NoFrustumCulling,
                 RenderLayers::layer(0).with(29),
             ))
+            .with_children(|p| {
+                canopy_fill_child = p
+                    .spawn((
+                        Mesh3d(canopy_mesh.clone()),
+                        MeshMaterial3d(canopy_fill.clone()),
+                        Transform::IDENTITY,
+                        Visibility::Hidden,
+                        NotShadowCaster,
+                        NoFrustumCulling,
+                    ))
+                    .id();
+            })
             .id();
+        wire_fill_entities.push(canopy_fill_child);
+
+        let mut ferns_fill_child = Entity::PLACEHOLDER;
         ferns_entity = parent
             .spawn((
                 Name::new("SS4 • ground cover"),
@@ -2444,7 +2691,20 @@ fn finalize_forest(
                 NotShadowCaster,
                 NoFrustumCulling,
             ))
+            .with_children(|p| {
+                ferns_fill_child = p
+                    .spawn((
+                        Mesh3d(ferns_mesh.clone()),
+                        MeshMaterial3d(ferns_fill.clone()),
+                        Transform::IDENTITY,
+                        Visibility::Hidden,
+                        NotShadowCaster,
+                        NoFrustumCulling,
+                    ))
+                    .id();
+            })
             .id();
+        wire_fill_entities.push(ferns_fill_child);
         shade_entity = parent
             .spawn((
                 Name::new("SS4 • diffuse root occlusion"),
@@ -2499,6 +2759,7 @@ fn finalize_forest(
         shade_mesh,
         shade_buf: DynamicBatchBuf::new(CAP_SHADE, 4, 6),
         horizon_entity,
+        wire_fill_entities,
         foliage_mat_handles,
         inspect_mat_handles,
         light_applied: false,
@@ -2515,11 +2776,12 @@ fn update_forest(
     mut commands: Commands,
     state: Option<ResMut<ForestState>>,
     baked_light: Option<Res<BakedLight>>,
+    car_ov: Option<Res<CarViewOverride>>,
     settings: Res<Settings>,
-    pass: Res<ReplayPass>,
+    rig: Res<CameraRigState>,
     car: Res<CarState>,
     mut stats: ResMut<ForestStats>,
-    cam_q: Query<(&GlobalTransform, &Projection), With<MainCamera>>,
+    cam_q: Query<(&GlobalTransform, &Projection, &Camera), With<MainCamera>>,
     mut root_q: Query<&mut Visibility, With<ForestRoot>>,
     mut entity_q: Query<(&mut Transform, &mut Visibility), Without<ForestRoot>>,
     mut foliage_mats: ResMut<Assets<FoliageMaterial>>,
@@ -2548,9 +2810,13 @@ fn update_forest(
         light_just_applied = true;
     }
 
-    let active_pass = *pass;
-    let was_orbit = state.last_pass == Some(ReplayPass::Orbit);
-    let orbit = active_pass == ReplayPass::Orbit;
+    let active_pass = rig.effective_pass;
+    let active_aov = rig.active_film_aov;
+    let orbit = active_pass == ReplayPass::Orbit
+        || rig.is_orbit
+        || car_ov.as_ref().and_then(|o| o.force_studio_orbit) == Some(true);
+    let pass_key = (active_pass, active_aov, orbit);
+    let was_orbit = state.last_pass.map(|(_, _, o)| o) == Some(true);
     for mut v in &mut root_q {
         *v = if orbit {
             Visibility::Hidden
@@ -2559,11 +2825,29 @@ fn update_forest(
         };
     }
     if orbit {
-        state.last_pass = Some(active_pass);
+        state.last_pass = Some(pass_key);
         return;
     }
 
-    // Update outsideCabin clip matrix on all foliage & inspection materials every frame.
+    // Determine effective inspection mode (Film AOV overrides Game pass when != None).
+    // Returns (solid_mode, edge_mode_opt, mist_enabled, use_wire_fill).
+    let inspect_spec: Option<(f32, Option<f32>, f32, bool)> = match active_aov {
+        FilmAovMode::Albedo => Some((4.0, None, 0.0, false)),
+        FilmAovMode::FilmNormals => Some((5.0, None, 0.0, false)),
+        FilmAovMode::SelectiveClayBeat4 => Some((6.0, None, 1.0, false)),
+        FilmAovMode::SelectiveClayBeat5 => Some((7.0, None, 0.0, false)),
+        FilmAovMode::FirstBounce => Some((8.0, None, 1.0, false)),
+        FilmAovMode::WireframeLattice => Some((9.0, Some(10.0), 0.0, true)),
+        FilmAovMode::None => match active_pass {
+            ReplayPass::Clay => Some((0.0, None, 1.0, false)),
+            ReplayPass::Normals => Some((1.0, None, 0.0, false)),
+            ReplayPass::Wireframe => Some((2.0, Some(3.0), 0.0, true)),
+            _ => None,
+        },
+    };
+    let debug = inspect_spec.is_some();
+
+    // Update outsideCabin clip matrix (and active mode / mist flags) on all materials every frame.
     let inv_body = stage_math::body_inverse(&car);
     for h in &state.foliage_mat_handles {
         if let Some(mut m) = foliage_mats.get_mut(h) {
@@ -2573,6 +2857,14 @@ fn update_forest(
     for h in &state.inspect_mat_handles {
         if let Some(mut m) = inspect_mats.get_mut(h) {
             m.uniforms.inv_body = inv_body;
+            if let Some((solid_mode, edge_mode_opt, mist_en, _)) = inspect_spec {
+                m.uniforms.sky_color.w = mist_en;
+                m.uniforms.bearing_mode.w = if m.wireframe {
+                    edge_mode_opt.unwrap_or(3.0)
+                } else {
+                    solid_mode
+                };
+            }
         }
     }
 
@@ -2581,7 +2873,7 @@ fn update_forest(
     let teleported = car_pos.distance_squared(state.last_car_pos) > 20.0 * 20.0;
 
     // Never cull from a stale studio Orbit camera or mirror camera after a Film/Replay beat cut.
-    let (eye, fwd, frustum) = if let Some((tf, proj)) = cam_q.iter().next() {
+    let (eye, fwd, frustum) = if let Some((tf, proj, cam)) = cam_q.iter().next() {
         let cam_eye = tf.translation();
         if cam_eye.distance_squared(car_pos) > 30.0 * 30.0 || was_orbit || teleported {
             (car_pos, car_fwd, None)
@@ -2589,17 +2881,12 @@ fn update_forest(
             (
                 cam_eye,
                 tf.forward().as_vec3(),
-                FrustumPlanes::from_camera(tf, proj),
+                FrustumPlanes::from_camera(tf, proj, cam),
             )
         }
     } else {
         (car_pos, car_fwd, None)
     };
-
-    let debug = matches!(
-        active_pass,
-        ReplayPass::Wireframe | ReplayPass::Normals | ReplayPass::Clay
-    );
 
     if let Ok((mut htf, mut hv)) = entity_q.get_mut(state.horizon_entity) {
         htf.translation = eye;
@@ -2611,38 +2898,39 @@ fn update_forest(
     }
 
     let quality = settings.quality;
-    let pass_changed = state.last_pass != Some(active_pass);
+    let pass_changed = state.last_pass != Some(pass_key);
     let quality_changed = state.last_quality != Some(quality);
     let moved = eye.distance_squared(state.last_eye) > 0.06
         || fwd.dot(state.last_fwd) < 0.9999
         || was_orbit
         || teleported;
 
-    // Swap material component between FoliageMaterial and ForestInspectionMaterial on pass change.
+    // Swap material component between FoliageMaterial and ForestInspectionMaterial on pass/AOV change.
     if pass_changed {
+        let use_wire_fill = inspect_spec.is_some_and(|s| s.3);
         let swap_cutout = |cmds: &mut Commands,
                            e: Entity,
                            stock: &Handle<FoliageMaterial>,
                            clay: &Handle<ForestInspectionMaterial>,
                            normals: &Handle<ForestInspectionMaterial>,
                            wire: &Handle<ForestInspectionMaterial>| {
-            match active_pass {
-                ReplayPass::Clay => {
-                    cmds.entity(e)
-                        .remove::<MeshMaterial3d<FoliageMaterial>>()
-                        .insert(MeshMaterial3d(clay.clone()));
-                }
-                ReplayPass::Normals => {
-                    cmds.entity(e)
-                        .remove::<MeshMaterial3d<FoliageMaterial>>()
-                        .insert(MeshMaterial3d(normals.clone()));
-                }
-                ReplayPass::Wireframe => {
+            match inspect_spec {
+                Some((_, Some(_), _, _)) => {
                     cmds.entity(e)
                         .remove::<MeshMaterial3d<FoliageMaterial>>()
                         .insert(MeshMaterial3d(wire.clone()));
                 }
-                _ => {
+                Some((mode, None, _, _)) if (mode - 1.0).abs() < 0.5 || (mode - 5.0).abs() < 0.5 => {
+                    cmds.entity(e)
+                        .remove::<MeshMaterial3d<FoliageMaterial>>()
+                        .insert(MeshMaterial3d(normals.clone()));
+                }
+                Some(_) => {
+                    cmds.entity(e)
+                        .remove::<MeshMaterial3d<FoliageMaterial>>()
+                        .insert(MeshMaterial3d(clay.clone()));
+                }
+                None => {
                     cmds.entity(e)
                         .remove::<MeshMaterial3d<ForestInspectionMaterial>>()
                         .insert(MeshMaterial3d(stock.clone()));
@@ -2698,6 +2986,17 @@ fn update_forest(
                 &sp.inspect_wire,
             );
         }
+        // Enable the solid dark depth-pre-fill child pass in Wireframe & WireframeLattice modes.
+        let fill_vis = if use_wire_fill {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        };
+        for &fe in &state.wire_fill_entities {
+            if let Ok((_, mut vis)) = entity_q.get_mut(fe) {
+                *vis = fill_vis;
+            }
+        }
     }
 
     if !moved && !quality_changed && !pass_changed && !light_just_applied {
@@ -2708,7 +3007,7 @@ fn update_forest(
     state.last_fwd = fwd;
     state.last_car_pos = car_pos;
     state.last_quality = Some(quality);
-    state.last_pass = Some(active_pass);
+    state.last_pass = Some(pass_key);
 
     let limits = draw_limits(quality);
     let tree_pad_sq = (limits.trees + 12.0) * (limits.trees + 12.0);

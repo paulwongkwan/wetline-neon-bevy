@@ -34,13 +34,13 @@ use bevy::transform::TransformSystems;
 
 use crate::baked_light::BakedLight;
 use crate::post_and_passes::{
-    mesh_inspection_attr_mask, CameraRigState, CameraRigUpdate, FoliageMistMaterial,
+    mesh_inspection_attr_mask, CameraRigState, CameraRigUpdate, FilmAovMode, FoliageMistMaterial,
     FoliageMistUniform, HideOnInspection, InspectionMaterial, MistResources, WorldOnly,
     ATTRIBUTE_PLANT_UV, SKY_LINEAR,
 };
 use crate::stage::Stage;
 use crate::types::{
-    CarState, Quality, ReplayPass, Settings, STAGE_HAIRPIN_LEFT_S, STAGE_HAIRPIN_RIGHT_S,
+    CarState, GameMode, Quality, ReplayPass, Settings, STAGE_HAIRPIN_LEFT_S, STAGE_HAIRPIN_RIGHT_S,
     STAGE_JUNCTION_S, STAGE_MAX_S, STAGE_MIN_S,
 };
 
@@ -200,6 +200,7 @@ fn build_lattice_texture(images: &mut Assets<Image>) -> Handle<Image> {
         TextureFormat::Rgba8Unorm,
         RenderAssetUsages::default(),
     );
+    generate_rgba8_mipmaps(&mut img, false, false);
     img.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
         address_mode_u: ImageAddressMode::Repeat,
         address_mode_v: ImageAddressMode::Repeat,
@@ -207,6 +208,67 @@ fn build_lattice_texture(images: &mut Assets<Image>) -> Handle<Image> {
         min_filter: ImageFilterMode::Linear,
         mipmap_filter: ImageFilterMode::Linear,
         anisotropy_clamp: 4,
+        ..default()
+    });
+    images.add(img)
+}
+
+/// Procedural 128x64 RGBA8 soft alpha atlas for ballistic `TyreSpray` (`pavement-spray.ts:25-33`):
+/// - Left 64x64 (`u in [0.0, 0.5]`): smooth circular droplet `1 - smoothstep(0.15, 1.0, r^2)`
+/// - Right 64x64 (`u in [0.5, 1.0]`): Gaussian turbulent eddy mist `exp(-4.5*r^2) * (1 + 0.34*eddy)`
+fn build_spray_atlas_texture(images: &mut Assets<Image>) -> Handle<Image> {
+    let w = 128usize;
+    let h = 64usize;
+    let mut data = vec![255u8; w * h * 4];
+    let smoothstep = |e0: f32, e1: f32, x: f32| -> f32 {
+        let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    for y in 0..h {
+        let ry = ((y as f32 + 0.5) / h as f32) * 2.0 - 1.0;
+        for x in 0..64 {
+            let rx = ((x as f32 + 0.5) / 64.0) * 2.0 - 1.0;
+            let r2 = rx * rx + ry * ry;
+
+            // Left tile: smooth radial water/gravel droplet.
+            let drop_a = (1.0 - smoothstep(0.15, 1.0, r2)).clamp(0.0, 1.0);
+            let i_drop = (y * w + x) * 4;
+            data[i_drop] = 255;
+            data[i_drop + 1] = 255;
+            data[i_drop + 2] = 255;
+            data[i_drop + 3] = (drop_a * 255.0).round() as u8;
+
+            // Right tile: soft Gaussian turbulent eddy mist (`pavement-spray.ts:27-32`).
+            let phase = 1.7_f32;
+            let eddy = (rx * 6.7 + ry * 12.1 + phase).sin()
+                + (rx * -11.9 + ry * 17.2 + phase * 2.1).sin() * 0.73
+                + (rx * 22.7 - ry * 25.5 - phase).sin() * 0.45;
+            let mist_a = ((-4.5 * r2).exp() * (1.0 + 0.34 * eddy) * (1.0 - smoothstep(0.75, 1.0, r2)))
+                .clamp(0.0, 1.0);
+            let i_mist = (y * w + (x + 64)) * 4;
+            data[i_mist] = 255;
+            data[i_mist + 1] = 255;
+            data[i_mist + 2] = 255;
+            data[i_mist + 3] = (mist_a * 255.0).round() as u8;
+        }
+    }
+    let mut img = Image::new(
+        Extent3d {
+            width: w as u32,
+            height: h as u32,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        data,
+        TextureFormat::Rgba8Unorm,
+        RenderAssetUsages::default(),
+    );
+    img.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+        address_mode_u: ImageAddressMode::ClampToEdge,
+        address_mode_v: ImageAddressMode::ClampToEdge,
+        mag_filter: ImageFilterMode::Linear,
+        min_filter: ImageFilterMode::Linear,
+        mipmap_filter: ImageFilterMode::Nearest,
         ..default()
     });
     images.add(img)
@@ -713,6 +775,12 @@ fn generate_pending_tile_mipmaps(
     });
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ActivePavementInspection {
+    Game(ReplayPass),
+    Film(FilmAovMode),
+}
+
 #[derive(Resource)]
 struct PavementHandles {
     road_mat: Handle<PavementMaterial>,
@@ -726,8 +794,9 @@ struct PavementHandles {
     mirror_frame: u64,
     mirror_last_time: f64,
     mirror_prior_shot: String,
-    active_inspection: Option<ReplayPass>,
+    active_inspection: Option<ActivePavementInspection>,
     saved_materials: Vec<(Entity, Handle<PavementMaterial>)>,
+    ephemeral_inspection_handles: Vec<Handle<InspectionMaterial>>,
     wireframe_clones: Vec<Entity>,
 }
 
@@ -1134,15 +1203,19 @@ fn setup_pavement(
         Transform::IDENTITY,
     ));
 
-    // Spawn dynamic ballistic TyreSpray billboard mesh (1 degenerate triangle so MeshAllocator never warns).
+    // Spawn dynamic ballistic TyreSpray billboard mesh (1 degenerate triangle so MeshAllocator never warns)
+    // backed by the soft Gaussian droplet + turbulent eddy mist alpha atlas (`pavement-spray.ts`).
+    let spray_atlas = build_spray_atlas_texture(&mut images);
     let mut spray_mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default());
     spray_mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, vec![[0.0_f32; 3]; 3]);
     spray_mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0_f32, 1.0, 0.0]; 3]);
+    spray_mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, vec![[0.0_f32, 0.0]; 3]);
     spray_mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, vec![[0.0_f32; 4]; 3]);
     spray_mesh.insert_indices(Indices::U32(vec![0, 0, 0]));
     let spray_mesh_handle = meshes.add(spray_mesh);
     let spray_mat = std_mats.add(StandardMaterial {
         base_color: Color::WHITE,
+        base_color_texture: Some(spray_atlas),
         unlit: true,
         alpha_mode: AlphaMode::Blend,
         cull_mode: None,
@@ -1192,6 +1265,7 @@ fn setup_pavement(
         mirror_prior_shot: String::new(),
         active_inspection: None,
         saved_materials: Vec::new(),
+        ephemeral_inspection_handles: Vec::new(),
         wireframe_clones: Vec::new(),
     });
 }
@@ -1202,10 +1276,12 @@ fn setup_pavement(
 
 fn update_pavement_and_mirror(
     time: Res<Time>,
+    mode: Res<State<GameMode>>,
     car_state: Res<CarState>,
     settings: Res<Settings>,
     stage: Option<Res<Stage>>,
     rig: Res<CameraRigState>,
+    car_ov: Option<Res<crate::car::CarViewOverride>>,
     mist: Res<MistResources>,
     mut handles: ResMut<PavementHandles>,
     mut mirror_extract: ResMut<PavementMirrorExtract>,
@@ -1214,16 +1290,21 @@ fn update_pavement_and_mirror(
     mut mirror_cam: Query<(&mut Camera, &mut Transform, &mut Projection), With<PavementMirrorCamera>>,
     mut chunks: Query<(&mut RibbonChunk, &mut Mesh3d, &mut Visibility)>,
 ) {
+    let in_studio = rig.is_orbit
+        || (*mode.get() == GameMode::Film
+            && car_ov
+                .as_deref()
+                .and_then(|o| o.force_studio_orbit)
+                == Some(true));
     let reflective = matches!(
         rig.effective_pass,
         ReplayPass::Regular | ReplayPass::Road | ReplayPass::Droplets
-    );
-    mirror_extract.active = reflective && !rig.is_orbit;
+    ) && rig.active_film_aov == FilmAovMode::None;
+    let mut mirror_active = reflective && !in_studio;
 
     // Update planar reflection mirror camera (`pavement-reflection.ts`).
     if let Ok((mut cam, mut cam_tf, mut proj)) = mirror_cam.single_mut() {
-        cam.is_active = reflective && !rig.is_orbit;
-        if cam.is_active {
+        if mirror_active {
             let quality = settings.quality;
             let width: u32 = match quality {
                 Quality::Low => 208,
@@ -1240,7 +1321,10 @@ fn update_pavement_and_mirror(
                 && (car_state.time - handles.mirror_last_time).abs() < 0.047
                 && handles.mirror_frame % (if quality == Quality::Low { 3 } else { 2 }) != 0;
 
-            if !cadence_skip {
+            if cadence_skip {
+                // Actually disable the mirror camera AND mip downsample pass on skipped cadence frames!
+                mirror_active = false;
+            } else {
                 handles.mirror_prior_shot = rig.active_shot.clone();
                 handles.mirror_last_time = car_state.time;
                 if handles.mirror_width != width || handles.mirror_height != height {
@@ -1323,12 +1407,18 @@ fn update_pavement_and_mirror(
                 handles.mirror_projector = proj_mat * eye_tf.to_matrix().inverse();
             }
         }
+        cam.is_active = mirror_active;
     }
+    mirror_extract.active = mirror_active;
 
-    // Update road & bank PavementMaterial uniforms (`pavement.ts::update`).
+    // Update road & bank PavementMaterial uniforms (`pavement.ts::update` + `film.cpp:17-21`).
     let shadow_strength = (1.0 - 0.27 * (car_state.air * 3.3).min(1.0)) as f32;
     let diagnostic = if rig.effective_pass == ReplayPass::Road {
-        1.0
+        if *mode.get() == GameMode::Film {
+            2.0
+        } else {
+            1.0
+        }
     } else {
         0.0
     };
@@ -1367,7 +1457,7 @@ fn update_pavement_and_mirror(
         Quality::High => 1.0,
     };
     for (mut chunk, mut mesh3d, mut vis) in &mut chunks {
-        if rig.is_orbit {
+        if in_studio {
             *vis = Visibility::Hidden;
             continue;
         }
@@ -1396,7 +1486,8 @@ fn update_pavement_and_mirror(
     }
 }
 
-/// Swap pavement meshes to `InspectionMaterial` on `Clay` / `Normals` / `Wireframe` passes.
+/// Swap pavement meshes to `InspectionMaterial` on Game (`Clay`/`Normals`/`Wireframe`)
+/// and Film AOV passes cleanly without leaking `InspectionMaterial` handles.
 fn sync_pavement_inspection(
     mut commands: Commands,
     rig: Res<CameraRigState>,
@@ -1406,9 +1497,15 @@ fn sync_pavement_inspection(
     mut inspection_mats: ResMut<Assets<InspectionMaterial>>,
     pavement_entities: Query<(Entity, &Mesh3d, &MeshMaterial3d<PavementMaterial>), With<PavementMeshTag>>,
 ) {
-    let desired = match rig.effective_pass {
-        ReplayPass::Clay | ReplayPass::Normals | ReplayPass::Wireframe => Some(rig.effective_pass),
-        _ => None,
+    let desired: Option<ActivePavementInspection> = if rig.active_film_aov != FilmAovMode::None {
+        Some(ActivePavementInspection::Film(rig.active_film_aov))
+    } else {
+        match rig.effective_pass {
+            ReplayPass::Clay | ReplayPass::Normals | ReplayPass::Wireframe => {
+                Some(ActivePavementInspection::Game(rig.effective_pass))
+            }
+            _ => None,
+        }
     };
     if handles.active_inspection == desired {
         return;
@@ -1425,16 +1522,25 @@ fn sync_pavement_inspection(
                 .insert(MeshMaterial3d(mat_h));
         }
     }
+    for h in handles.ephemeral_inspection_handles.drain(..) {
+        inspection_mats.remove(h.id());
+    }
     handles.active_inspection = desired;
 
     let Some(pass) = desired else {
         return;
     };
-    let mode_f = match pass {
-        ReplayPass::Clay => 0.0,
-        ReplayPass::Normals => 1.0,
-        ReplayPass::Wireframe => 2.0,
-        _ => 0.0,
+    let (mode_f, edge_mode_opt) = match pass {
+        ActivePavementInspection::Game(ReplayPass::Clay) => (0.0, None),
+        ActivePavementInspection::Game(ReplayPass::Normals) => (1.0, None),
+        ActivePavementInspection::Game(ReplayPass::Wireframe) => (2.0, Some(3.0)),
+        ActivePavementInspection::Film(FilmAovMode::Albedo) => (4.0, None),
+        ActivePavementInspection::Film(FilmAovMode::FilmNormals) => (5.0, None),
+        ActivePavementInspection::Film(FilmAovMode::SelectiveClayBeat4) => (6.0, None),
+        ActivePavementInspection::Film(FilmAovMode::SelectiveClayBeat5) => (7.0, None),
+        ActivePavementInspection::Film(FilmAovMode::FirstBounce) => (8.0, None),
+        ActivePavementInspection::Film(FilmAovMode::WireframeLattice) => (9.0, Some(10.0)),
+        _ => (0.0, None),
     };
     let c = rig.survey_bearing.cos();
     let s = rig.survey_bearing.sin();
@@ -1451,6 +1557,8 @@ fn sync_pavement_inspection(
         sky_color: Vec4::new(SKY_LINEAR.x, SKY_LINEAR.y, SKY_LINEAR.z, mist.enabled),
         bearing_mode: Vec4::new(c, s, 0.5, mode_f),
         flags: Vec4::ZERO,
+        albedo_color: Vec4::new(0.068, 0.072, 0.074, 0.0),
+        surface_params: Vec4::new(0.42, 0.0, 0.0, 7.0),
     };
     let solid = inspection_mats.add(InspectionMaterial {
         uniforms: base_u,
@@ -1459,20 +1567,21 @@ fn sync_pavement_inspection(
         wireframe_edges: false,
         attr_mask: pavement_mask,
     });
-    let edges = if pass == ReplayPass::Wireframe {
-        Some(inspection_mats.add(InspectionMaterial {
+    handles.ephemeral_inspection_handles.push(solid.clone());
+    let edges = edge_mode_opt.map(|em| {
+        let eh = inspection_mats.add(InspectionMaterial {
             uniforms: crate::post_and_passes::InspectionUniform {
-                bearing_mode: Vec4::new(c, s, 0.5, 3.0),
+                bearing_mode: Vec4::new(c, s, 0.5, em),
                 ..base_u
             },
             cutout_tex: mist.white_fallback.clone(),
             mist_tex: mist.image.clone(),
             wireframe_edges: true,
             attr_mask: pavement_mask,
-        }))
-    } else {
-        None
-    };
+        });
+        handles.ephemeral_inspection_handles.push(eh.clone());
+        eh
+    });
 
     for (entity, mesh, mat_h) in &pavement_entities {
         handles.saved_materials.push((entity, mat_h.0.clone()));
@@ -1610,8 +1719,10 @@ fn update_tyre_spray(
 
     let mut positions: Vec<[f32; 3]> = Vec::new();
     let mut normals: Vec<[f32; 3]> = Vec::new();
+    let mut uvs: Vec<[f32; 2]> = Vec::new();
     let mut colors: Vec<[f32; 4]> = Vec::new();
     let mut indices: Vec<u32> = Vec::new();
+    let cam_pos = rig.active_camera_transform.translation;
 
     for p in &mut spray.slots {
         if p.life <= 0.0 {
@@ -1640,7 +1751,8 @@ fn update_tyre_spray(
             (p.vy - car_state.vy) as f32,
             (p.vz - car_state.vz) as f32,
         );
-        let stretch_k = if p.mist > 0.5 { 0.013_f32 } else { 0.0042_f32 };
+        let is_mist = p.mist > 0.5;
+        let stretch_k = if is_mist { 0.013_f32 } else { 0.0042_f32 };
         let v_view = view_mat.transform_vector3(rel_vel);
         let dir2 = Vec2::new(v_view.x + 0.0001, v_view.y);
         let dir_len = dir2.length();
@@ -1655,8 +1767,13 @@ fn update_tyre_spray(
 
         let water_col = Vec3::new(0.704, 0.77, 0.782);
         let dirt_col = Vec3::new(0.104, 0.071, 0.045);
-        let rgb = water_col.lerp(dirt_col, p.dirt as f32) * (p.light as f32);
-        let alpha = (p.alpha * (1.0 - age) * if p.mist > 0.5 { 0.42 } else { 0.72 }) as f32;
+        let mut rgb = water_col.lerp(dirt_col, p.dirt as f32) * (p.light as f32);
+        // Apply per-particle `forestMist` veil so distant spray fades seamlessly into Kestrel Forest fog.
+        let dist = (centre - cam_pos).length();
+        let opt = (dist - 1.8).max(0.0) * 0.0165;
+        let veil = (1.0 - (-(opt * opt)).exp()).clamp(0.0, 1.0);
+        rgb = rgb.lerp(SKY_LINEAR, veil);
+        let alpha = (p.alpha * (1.0 - age)) as f32;
 
         let base_v = positions.len() as u32;
         let corners = [
@@ -1665,9 +1782,13 @@ fn update_tyre_spray(
             centre + ax_w + pp_w,
             centre - ax_w + pp_w,
         ];
-        for c in corners {
+        // Left half of 128x64 atlas = crisp circular droplet; right half = Gaussian eddy mist.
+        let (u0, u1) = if is_mist { (0.5, 1.0) } else { (0.0, 0.5) };
+        let quad_uvs = [[u0, 0.0], [u1, 0.0], [u1, 1.0], [u0, 1.0]];
+        for (c, q_uv) in corners.into_iter().zip(quad_uvs) {
             positions.push(c.to_array());
             normals.push([0.0, 1.0, 0.0]);
+            uvs.push(q_uv);
             colors.push([rgb.x, rgb.y, rgb.z, alpha]);
         }
         indices.extend_from_slice(&[
@@ -1692,6 +1813,7 @@ fn update_tyre_spray(
     if has_particles && let Some(mut mesh) = meshes.get_mut(&spray.mesh) {
         mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
         mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
         mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
         mesh.insert_indices(Indices::U32(indices));
     }

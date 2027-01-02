@@ -1,27 +1,18 @@
-// Wetline — Inspection Pass Shader: Clay, Film-Survey Normals, Two-Pass Wireframe (Fill + Edges)
-// (Bevy 0.20.1 / wgpu 30 pure WGSL)
-// 1:1 port of reference/game/src/view/inspection.ts + cabin clip + forestMist.
+// Wetline — Inspection & Film AOV Pass Shader (Bevy 0.20.1 / wgpu 30 pure WGSL)
+// 1:1 port of reference/game/src/view/inspection.ts + reference/src/{path.cu,film.cpp,film_card.hpp}.
 //
 // Modes (u.bearing_mode.w):
-//   0.0 = clay           (soft studio top+key clay lighting, forestMist enabled)
-//   1.0 = normals        (film-survey rotated world normals mapped to [0,1], mist off, AgX bypassed)
-//   2.0 = wireframe_fill (dark depth-pre-fill pass with polygonOffset(1,2), mist off)
-//   3.0 = wireframe_edge (cyan-teal wireframe edges pass with PolygonMode::Line, mist off)
-//
-// Cutout modes (u.flags.z) preserve exact foliage silhouettes & cabin clip during inspection:
-//   0.0 = opaque regular mesh
-//   1.0 = projected crown tree (spruce/spruce-dense/birch, crowns.webp, alphaTest 0.525)
-//   2.0 = folded tree sheet    (canopy, crowns.webp + plantUV + trunk cutout, alphaTest 0.44)
-//   3.0 = folded verge sheet   (ferns/grass, verge.webp + plantUV, alphaTest 0.46)
-//   4.0 = cabin-clipped solid foliage (shrub/bracken, alphaTest 0.5)
-//
-// Bind groups (Bevy 0.20.1 MeshPipeline):
-//   @group(0) @binding(0) View (uniform)
-//   @group(2) @binding(0) mesh: array<Mesh> (storage, read)
-//   @group(3) @binding(0) InspectionUniform (uniform)
-//   @group(3) @binding(1) cutout_tex (crowns.webp / verge.webp / 1x1 white)
-//   @group(3) @binding(2) mist_tex (4 m referenceLevel RGBA8)
-//   @group(3) @binding(3) linear_sampler (ClampToEdge, LinearMipmapLinear)
+//   0.0  = clay                 (Game soft studio top+key clay lighting, forestMist enabled)
+//   1.0  = normals              (Game film-survey rotated world normals mapped to [0,1], mist off, AgX bypassed)
+//   2.0  = wireframe_fill       (Game dark depth-pre-fill pass with polygonOffset, mist off)
+//   3.0  = wireframe_edge       (Game cyan-teal wireframe edges pass with PolygonMode::Line, mist off)
+//   4.0  = film_albedo          (Film Beat 2-3 Band 1: unfogged diffuse albedo, mist off)
+//   5.0  = film_normals         (Film Beat 2-3 Band 2: C++ path.cu Z-up normals, sky=(0.015,0.022,0.024))
+//   6.0  = selective_clay_beat4 (Film Beat 4 / 6a r.pass=3: uniform neutral 0.35 clay)
+//   7.0  = selective_clay_beat5 (Film Beat 5 r.pass=2: selective studio clay w/ softbox reflections)
+//   8.0  = first_bounce         (Film Beat 2-3 Band 0: raw direct first-bounce lighting)
+//   9.0  = wire_lattice_fill    (Film Beat 6a REBUILD dark cage-lit fill)
+//   10.0 = wire_lattice_edge    (Film Beat 6a REBUILD cyan-teal wireframe lattice)
 
 struct ColorGrading {
     balance: mat3x3<f32>,
@@ -77,10 +68,14 @@ struct InspectionUniform {
     mist_bounds: vec4<f32>,
     // (sky_linear.r, sky_linear.g, sky_linear.b, mist_enabled)
     sky_color: vec4<f32>,
-    // (cos(bearing), sin(bearing), alpha_cutoff, mode [0=clay,1=normals,2=fill,3=edge])
+    // (cos(bearing), sin(bearing), alpha_cutoff, mode [0..10])
     bearing_mode: vec4<f32>,
     // (is_cutout [0|1], clip_cabin [0|1], cutout_kind [0..4], species_col [0|1|2])
     flags: vec4<f32>,
+    // (base_albedo_linear.rgb, has_albedo_tex [0|1])
+    albedo_color: vec4<f32>,
+    // (roughness, metallic, emissive_boost, material_class [0=generic,1=rubber,2=metal,3=visor,4=paint,5=floor,6=accent,7=road])
+    surface_params: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> view: View;
@@ -241,9 +236,10 @@ fn vertex_pos_only(in: VertexInputPosOnly) -> VertexOutput {
 
 @fragment
 fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
-    // Evaluate alpha cutout & cabin clip under uniform control flow (u.flags is uniform).
+    // Evaluate alpha cutout, optional albedo texture, and cabin clip under uniform control flow.
     let cutout_kind = u.flags.z;
     var alpha: f32 = 1.0;
+    var tex_rgb = vec3<f32>(1.0);
 
     if (abs(cutout_kind - 1.0) < 0.5) {
         // Projected crown shoots on 3D tree models (spruce/spruce-dense/birch).
@@ -255,25 +251,31 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> @locatio
         let vv = (clamp(local.z * 1.32 - local.x * 0.14, -0.495, 0.495) + 0.5 + col) / 3.0;
         let va = 1.0 - clamp(local.y + local.z * 0.103, 0.005, 0.995);
         let vb = 1.0 - clamp(local.y - local.x * 0.071, 0.005, 0.995);
-        let sa = textureSample(cutout_tex, linear_sampler, vec2<f32>(uu, va)).a;
-        let sb = textureSample(cutout_tex, linear_sampler, vec2<f32>(vv, vb)).a;
+        let sa = textureSample(cutout_tex, linear_sampler, vec2<f32>(uu, va));
+        let sb = textureSample(cutout_tex, linear_sampler, vec2<f32>(vv, vb));
         let edge_blend = smoothstep(-0.21, 0.21, abs(in.local_normal.x) - abs(in.local_normal.z));
-        let spray_a = mix(sa, sb, edge_blend);
+        let spray = mix(sa, sb, edge_blend);
         let leaf_band = smoothstep(0.029, 0.114, local.y);
-        alpha = mix(1.0, spray_a * leaf_band, outer);
+        alpha = mix(1.0, spray.a * leaf_band, outer);
+        tex_rgb = mix(vec3<f32>(0.08, 0.065, 0.05), spray.rgb, outer);
     } else if (abs(cutout_kind - 2.0) < 0.5) {
         // Folded crown sheet (canopy).
         let coord = in.uv * in.plant_uv.zw + vec2<f32>(in.plant_uv.x, 0.0);
-        let ca = textureSampleBias(cutout_tex, linear_sampler, vec2<f32>(coord.x, 1.0 - coord.y), -0.48).a;
+        let c_samp = textureSampleBias(cutout_tex, linear_sampler, vec2<f32>(coord.x, 1.0 - coord.y), -0.48);
         let trunk_hole = max(
             smoothstep(0.049, 0.124, abs(in.uv.x - 0.5)),
             smoothstep(0.0, 0.023, in.uv.y - in.plant_uv.y),
         );
-        alpha = ca * trunk_hole;
+        alpha = c_samp.a * trunk_hole;
+        tex_rgb = c_samp.rgb;
     } else if (abs(cutout_kind - 3.0) < 0.5) {
         // Folded verge/bracken/grass sheet.
         let coord = in.uv * in.plant_uv.zw + in.plant_uv.xy;
-        alpha = textureSampleBias(cutout_tex, linear_sampler, vec2<f32>(coord.x, 1.0 - coord.y), -0.48).a;
+        let v_samp = textureSampleBias(cutout_tex, linear_sampler, vec2<f32>(coord.x, 1.0 - coord.y), -0.48);
+        alpha = v_samp.a;
+        tex_rgb = v_samp.rgb;
+    } else if (u.albedo_color.a > 0.5) {
+        tex_rgb = textureSample(cutout_tex, linear_sampler, in.uv).rgb;
     }
 
     if (u.flags.y > 0.5) {
@@ -305,25 +307,29 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> @locatio
     let is_cutout = u.flags.x > 0.5;
 
     // Match Three.js WebGPU `normalWorldGeometry` (inspection.ts:14), which does NOT negate
-    // back-facing DoubleSide normals by `front_facing` on ANY mesh in `normals` mode.
+    // back-facing DoubleSide normals by `front_facing` on ANY mesh in Game `normals` mode (1.0).
     let face_sign = select(-1.0, 1.0, is_front);
     let w_sign = select(face_sign, 1.0, abs(mode - 1.0) < 0.5);
     let w = safe_w * w_sign;
     let n = safe_v * face_sign;
+    let base_albedo = clamp(u.albedo_color.rgb * tex_rgb, vec3<f32>(0.0), vec3<f32>(4.0));
+    let base_luma = dot(base_albedo, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let view_dist = length(in.view_position);
+    let view_dir = normalize(view.world_position - in.world_position);
 
-    // 1. Film-survey normals
+    // 1. Game Film-survey normals (mode == 1.0)
     let survey_normal = vec3<f32>(w.x * c + w.z * s, w.x * s - w.z * c, w.y);
     let normals_rgb = survey_normal * 0.5 + 0.5;
 
-    // 2. Clay shading
+    // 2. Game Clay shading (mode == 0.0)
     let top = pow(max(w.y * 0.56 + 0.44, 0.0), 2.45);
     let k_dot = max(dot(w, vec3<f32>(-0.38, 0.92, -0.083)), 0.0);
     let key = k_dot * k_dot;
     let soft = top * 0.494 + key * 0.193 + 0.025;
-    let shade = smoothstep(0.23, 1.1, length(in.view_position)) * 0.66 + 0.34;
+    let shade = smoothstep(0.23, 1.1, view_dist) * 0.66 + 0.34;
     let clay_rgb = vec3<f32>(1.0, 0.986, 0.959) * select(soft, soft * 0.47 + 0.085, is_cutout) * shade;
 
-    // 3. Wireframe fill + edges
+    // 3. Game Wireframe fill + edges (mode == 2.0 / 3.0)
     let vz = in.view_position.z * 0.052;
     let fade = exp(-(vz * vz));
     let edge_fade = select(fade, exp(-(vz * vz * 1.65)), is_cutout);
@@ -333,16 +339,116 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> @locatio
     let edge_rgb = mix(dark, vec3<f32>(0.136, 0.51, 0.62) * (abs(n.z) * 0.77 + 0.21) * edge_gain, edge_fade);
 
     var color = clay_rgb;
-    if (abs(mode - 1.0) < 0.5) {
+    var apply_mist = false;
+
+    if (abs(mode - 0.0) < 0.5) {
+        color = clay_rgb;
+        apply_mist = true;
+    } else if (abs(mode - 1.0) < 0.5) {
         color = normals_rgb;
     } else if (abs(mode - 2.0) < 0.5) {
         color = fill_rgb;
     } else if (abs(mode - 3.0) < 0.5) {
         color = edge_rgb;
+    } else if (abs(mode - 4.0) < 0.5) {
+        // FilmAovMode::Albedo (Beat 2-3 Band 1): unfogged diffuse albedo.
+        color = clamp(base_albedo, vec3<f32>(0.0), vec3<f32>(1.0));
+    } else if (abs(mode - 5.0) < 0.5) {
+        // FilmAovMode::FilmNormals (Beat 2-3 Band 2): C++ path.cu Z-up world normal (x, -z, y)*0.5+0.5.
+        let zup_n = vec3<f32>(w.x, -w.z, w.y);
+        color = clamp(zup_n * 0.5 + 0.5, vec3<f32>(0.0), vec3<f32>(1.0));
+    } else if (abs(mode - 6.0) < 0.5) {
+        // FilmAovMode::SelectiveClayBeat4 (r.pass == 3, path.cu:1911-1932 clay(m, false)):
+        // Uniform neutral 0.35 clay under overcast/studio lighting.
+        let hemi = max(w.y * 0.5 + 0.5, 0.0);
+        let key_d = max(dot(w, normalize(vec3<f32>(-0.35, 0.86, -0.36))), 0.0);
+        let rim_d = max(dot(w, normalize(vec3<f32>(0.55, 0.45, 0.70))), 0.0);
+        let fres = pow(1.0 - max(dot(w, view_dir), 0.0), 4.0);
+        let lit = 0.35 * (0.28 + 0.52 * hemi + 0.46 * key_d + 0.14 * rim_d) + 0.035 * fres;
+        color = vec3<f32>(0.97, 0.99, 1.0) * select(lit, lit * 0.58 + 0.04, is_cutout);
+        apply_mist = true;
+    } else if (abs(mode - 7.0) < 0.5) {
+        // FilmAovMode::SelectiveClayBeat5 (r.pass == 2, path.cu:1911-1932 clay(m, true)):
+        // Selective studio clay preserving floor darkening, metallic sheen, rubber, paint, and studio softboxes.
+        let mat_class = u.surface_params.w;
+        let z = sqrt(max(base_luma, 0.0));
+        var c_clay = vec3<f32>(0.29, 0.363, 0.395) * (0.41 + 1.08 * z);
+        var rough = 0.59;
+        var metal = 0.0;
+        if (abs(mat_class - 5.0) < 0.5) {
+            // FLOOR / Studio load-bed rails & rollers (`path.cu:1917-1920`)
+            c_clay = base_albedo * 0.54;
+            rough = 0.52;
+            metal = 0.22;
+        } else if (abs(mat_class - 1.0) < 0.5) {
+            // RUBBER
+            c_clay *= 0.37;
+        } else if (abs(mat_class - 2.0) < 0.5) {
+            // METAL
+            metal = 0.49;
+            rough = 0.35;
+            c_clay *= 1.21;
+        } else if (abs(mat_class - 3.0) < 0.5) {
+            // VISOR
+            c_clay *= 0.29;
+            rough = 0.155;
+            metal = 0.45;
+        } else if (abs(mat_class - 4.0) < 0.5) {
+            // PAINT
+            rough = 0.40;
+            if (z > 0.75) {
+                c_clay = vec3<f32>(0.71, 0.78, 0.79);
+            }
+        }
+        // Studio softbox lighting matching path.cu:2009-2020 (key, rim silk, fill, overhead strip).
+        let refl = reflect(-view_dir, w);
+        let key_axis = normalize(vec3<f32>(-0.46, 0.78, -0.42));
+        let rim_axis = normalize(vec3<f32>(0.58, 0.52, 0.63));
+        let fill_axis = normalize(vec3<f32>(0.42, 0.45, -0.78));
+        let ndl_k = max(dot(w, key_axis), 0.0);
+        let ndl_r = max(dot(w, rim_axis), 0.0);
+        let ndl_f = max(dot(w, fill_axis), 0.0);
+        let diff_irrad = vec3<f32>(0.06, 0.075, 0.088)
+            + vec3<f32>(0.72, 0.75, 0.79) * ndl_k
+            + vec3<f32>(0.42, 0.56, 0.64) * ndl_r
+            + vec3<f32>(0.24, 0.32, 0.39) * ndl_f;
+        let spec_exp = mix(42.0, 4.5, rough);
+        let spec_k = pow(max(dot(refl, key_axis), 0.0), spec_exp) * vec3<f32>(1.15, 1.20, 1.26);
+        let spec_r = pow(max(dot(refl, rim_axis), 0.0), spec_exp * 1.4) * vec3<f32>(1.45, 1.92, 2.18);
+        let silk = smoothstep(0.74, 0.94, refl.y) * vec3<f32>(0.48, 0.65, 0.80);
+        let f0 = mix(vec3<f32>(0.04), c_clay, metal);
+        let fres = f0 + (vec3<f32>(1.0) - f0) * pow(1.0 - max(dot(w, view_dir), 0.0), 5.0);
+        color = c_clay * (1.0 - metal * 0.65) * diff_irrad + (spec_k + spec_r + silk) * fres * (1.15 - rough * 0.75);
+    } else if (abs(mode - 8.0) < 0.5) {
+        // FilmAovMode::FirstBounce (Beat 2-3 Band 0): crisp raw direct lighting / 1st-bounce look.
+        let sun_dir = normalize(vec3<f32>(-0.34, 0.84, -0.42));
+        let ndl = max(dot(w, sun_dir), 0.0);
+        let sky_up = max(w.y, 0.0);
+        let h_vec = normalize(sun_dir + view_dir);
+        let rough = clamp(u.surface_params.x, 0.12, 0.95);
+        let spec = pow(max(dot(w, h_vec), 0.0), mix(48.0, 5.0, rough)) * (0.35 * (1.0 - rough * 0.65));
+        let direct = vec3<f32>(0.95, 0.98, 1.02) * (0.14 + 0.68 * sky_up + 0.92 * ndl);
+        color = base_albedo * direct + vec3<f32>(0.92, 0.96, 1.0) * spec;
+        apply_mist = true;
+    } else if (abs(mode - 9.0) < 0.5) {
+        // FilmAovMode::WireframeLattice fill (Beat 6a REBUILD, film.cpp:62-75).
+        let near_cage = 1.0 - smoothstep(1.2, 3.0, view_dist);
+        let key_dir = normalize(vec3<f32>(0.44, 0.82, -0.35));
+        let key_light = 0.21 + 0.79 * clamp(dot(key_dir, w), 0.0, 1.0);
+        let far_base = vec3<f32>(0.004, 0.009, 0.013);
+        let cage_fill = vec3<f32>(0.018, 0.025, 0.030) + vec3<f32>(0.071, 0.096, 0.11) * key_light;
+        color = mix(far_base, cage_fill, near_cage);
+    } else if (abs(mode - 10.0) < 0.5) {
+        // FilmAovMode::WireframeLattice edges (Beat 6a REBUILD, film.cpp:62-75).
+        let near = 1.0 - smoothstep(4.0, 24.0, view_dist);
+        let near_cage = 1.0 - smoothstep(1.2, 3.0, view_dist);
+        let density = (0.14 + 0.35 * near) * select(1.0, 0.62, is_cutout);
+        let far_wire = vec3<f32>(0.004, 0.009, 0.013) + vec3<f32>(0.092, 0.168, 0.203) * (density * 1.45);
+        let cage_wire = vec3<f32>(0.078, 0.141, 0.156) * (abs(n.z) * 0.65 + 0.35);
+        color = mix(far_wire, cage_wire, near_cage);
     }
 
-    // Only solid passes with mist enabled receive forestMist (clay; edges/normals have fog disabled).
-    if (mode < 2.5) {
+    if (apply_mist) {
         color = apply_forest_mist(color, in.world_position, in.view_position);
     }
 

@@ -1596,8 +1596,9 @@ impl LiveRecorder {
             if let Some(clip) = &bed.clip {
                 if bed.gain > 1e-5 {
                     let frame = clip.sample_linear(bed.pos, true);
-                    let pan_l = (1.0 - bed.pan).clamp(0.0, 2.0);
-                    let pan_r = (1.0 + bed.pan).clamp(0.0, 2.0);
+                    let angle = (bed.pan.clamp(-1.0, 1.0) + 1.0) * std::f32::consts::FRAC_PI_4;
+                    let pan_l = angle.cos() * std::f32::consts::SQRT_2;
+                    let pan_r = angle.sin() * std::f32::consts::SQRT_2;
                     if bed.is_studio {
                         sl += frame[0] * bed.gain * pan_l;
                         sr += frame[1] * bed.gain * pan_r;
@@ -1632,8 +1633,9 @@ impl LiveRecorder {
                 continue;
             }
             let frame = shot.clip.sample_linear(shot.pos, false);
-            let pan_l = (1.0 - shot.pan).clamp(0.0, 2.0);
-            let pan_r = (1.0 + shot.pan).clamp(0.0, 2.0);
+            let angle = (shot.pan.clamp(-1.0, 1.0) + 1.0) * std::f32::consts::FRAC_PI_4;
+            let pan_l = angle.cos() * std::f32::consts::SQRT_2;
+            let pan_r = angle.sin() * std::f32::consts::SQRT_2;
             if shot.is_studio {
                 sl += frame[0] * shot.gain * pan_l;
                 sr += frame[1] * shot.gain * pan_r;
@@ -1925,6 +1927,8 @@ fn update_audio_system(
     settings: Res<Settings>,
     session: Res<SessionState>,
     state: Res<CarState>,
+    intro_clock: Option<Res<crate::hud::IntroVideoClock>>,
+    window_focus: Option<Res<crate::input::WindowFocusState>>,
     mut engine: ResMut<AudioEngineState>,
 ) {
     let dt = time.delta_secs_f64();
@@ -1935,10 +1939,22 @@ fn update_audio_system(
     } else {
         ReplayPass::Regular
     };
-    let playing = matches!(
-        cur_mode,
-        GameMode::Countdown | GameMode::Racing | GameMode::Film
-    ) || (cur_mode == GameMode::Replay && session.replay_playing);
+    let focused = window_focus.as_ref().is_none_or(|f| f.0);
+    // Zero ALL live cpal voices/beds in GameMode::Film (rodio owns the 48kHz film soundtrack) or unfocused window.
+    if cur_mode == GameMode::Film || !focused {
+        engine.queue_event(AudioEvent::ReleaseAll);
+        if let Ok(mut g) = engine.shared.lock() {
+            g.master_gain = 0.0;
+            g.motor.voice = 0.0;
+            for b in &mut g.beds {
+                *b = BedTarget::default();
+            }
+        }
+        engine.last = None;
+        return;
+    }
+    let playing = matches!(cur_mode, GameMode::Countdown | GameMode::Racing)
+        || (cur_mode == GameMode::Replay && session.replay_playing);
 
     let next = Mark {
         mode: cur_mode,
@@ -2000,7 +2016,12 @@ fn update_audio_system(
     }
 
     if intro {
-        if new_scene {
+        if let Some(ic) = intro_clock {
+            engine.intro_elapsed = (ic.0 as f64).max(0.0);
+            if new_scene {
+                engine.intro_gear = 0;
+            }
+        } else if new_scene {
             engine.intro_elapsed = 0.0;
             engine.intro_gear = 0;
         } else {

@@ -12,8 +12,10 @@ use bevy::light::NotShadowCaster;
 use bevy::mesh::{Indices, PrimitiveTopology, VertexAttributeValues};
 use bevy::prelude::*;
 
+use crate::car::CarViewOverride;
 use crate::forest::stage_math::{self, StageSurvey};
-use crate::types::{CarState, PropKind, Quality, ReplayPass, RoadPoint, SessionState, Settings, StageProp};
+use crate::post_and_passes::CameraRigState;
+use crate::types::{CarState, GameMode, PropKind, Quality, ReplayPass, RoadPoint, SessionState, Settings, StageProp};
 
 const SIGN_NAMES: [&str; 5] = [
     "start",
@@ -321,21 +323,117 @@ fn post_transform(p: &StageProp, bent: bool) -> Transform {
     }
 }
 
-fn build_halo_texture() -> Image {
-    let w = 64u32;
-    let h = 32u32;
-    let mut data = vec![0u8; (w * h * 4) as usize];
-    for y in 0..h {
-        let ny = (y as f32 + 0.5) / h as f32 * 2.0 - 1.0;
+fn smoothstep_f32(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0).max(1e-6)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Exact `control-hardware.ts:42-43` dirty-foot darkening baked into vertex colors.
+fn bake_dirty_foot(mesh: &mut Mesh, foot: f32) {
+    let Some(VertexAttributeValues::Float32x3(pos)) = mesh.attribute(Mesh::ATTRIBUTE_POSITION)
+    else {
+        return;
+    };
+    let colors: Vec<[f32; 4]> = pos
+        .iter()
+        .map(|p| {
+            let clear = smoothstep_f32(0.0, foot * 0.66, p[1] + foot);
+            let c = clear * 0.65 + 0.35;
+            [c, c, c, 1.0]
+        })
+        .collect();
+    mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
+}
+
+/// Extract front white retro-reflective lens faces from marker/marker-far GLB (`x > 0.042`).
+fn marker_lens_mesh(g: &Mesh) -> Mesh {
+    let mut m = section(g, |x, _y, _z| x > 0.042);
+    if let Some(VertexAttributeValues::Float32x3(pos)) = m.attribute_mut(Mesh::ATTRIBUTE_POSITION) {
+        for p in pos.iter_mut() {
+            // Tiny +X bias avoids z-fighting against the base marker post mesh.
+            p[0] += 0.0012;
+        }
+    }
+    m
+}
+
+/// Exact `control-hardware.ts:44` roughness remap (`g * 0.69 + 0.088`) on glTF metallic-roughness map.
+fn remap_wet_roughness(
+    src_h: &Handle<Image>,
+    images: &mut Assets<Image>,
+) -> Option<Handle<Image>> {
+    let src = images.get(src_h)?;
+    if !matches!(
+        src.texture_descriptor.format,
+        bevy::render::render_resource::TextureFormat::Rgba8Unorm
+            | bevy::render::render_resource::TextureFormat::Rgba8UnormSrgb
+    ) {
+        return Some(src_h.clone());
+    }
+    let Some(mut data) = src.data.clone() else {
+        return Some(src_h.clone());
+    };
+    for px in data.chunks_exact_mut(4) {
+        let g = px[1] as f32 / 255.0;
+        px[1] = ((g * 0.69 + 0.088).clamp(0.0, 1.0) * 255.0).round() as u8;
+    }
+    let mut out = src.clone();
+    out.data = Some(data);
+    Some(images.add(out))
+}
+
+/// Procedural circular core/rim starter lens texture matching `control-hardware.ts:103-107`.
+fn build_starter_lens_texture() -> Image {
+    let size = 64u32;
+    let mut data = vec![0u8; (size * size * 4) as usize];
+    for y in 0..size {
+        let ny = (y as f32 + 0.5) / size as f32 * 2.0 - 1.0;
+        for x in 0..size {
+            let nx = (x as f32 + 0.5) / size as f32 * 2.0 - 1.0;
+            // Normalized radius squared relative to the circular lens aperture.
+            let r = (nx * nx + ny * ny) * 1.9;
+            let hot = (1.0 - smoothstep_f32(0.02, 0.45, r)) * 0.78 + 1.0;
+            let core = (1.0 - smoothstep_f32(0.72, 1.0, r)) * hot;
+            let spill = (1.0 + r * 1.64).powf(-1.65) * 0.145;
+            let edge_win = (1.0 - smoothstep_f32(1.4, 1.9, r)).max(0.0);
+            let intensity = ((core + spill) * edge_win / 1.78).clamp(0.0, 1.0);
+            let alpha = (intensity.powf(0.65) * 255.0).clamp(0.0, 255.0) as u8;
+            let lum = (intensity * 255.0).clamp(0.0, 255.0) as u8;
+            let k = ((y * size + x) * 4) as usize;
+            data[k] = lum;
+            data[k + 1] = lum;
+            data[k + 2] = lum;
+            data[k + 3] = alpha;
+        }
+    }
+    Image::new(
+        bevy::render::render_resource::Extent3d {
+            width: size,
+            height: size,
+            depth_or_array_layers: 1,
+        },
+        bevy::render::render_resource::TextureDimension::D2,
+        data,
+        bevy::render::render_resource::TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
+    )
+}
+
+/// Per-bulb radial additive halo texture matching `control-hardware.ts:108` windowed to 0 at edges.
+fn build_bulb_halo_texture() -> Image {
+    let size = 64u32;
+    let mut data = vec![0u8; (size * size * 4) as usize];
+    for y in 0..size {
+        let ny = (y as f32 + 0.5) / size as f32 * 2.0 - 1.0;
         let wy = (1.0 - ny * ny).max(0.0);
-        for x in 0..w {
-            let nx = (x as f32 + 0.5) / w as f32 * 2.0 - 1.0;
+        for x in 0..size {
+            let nx = (x as f32 + 0.5) / size as f32 * 2.0 - 1.0;
             let wx = (1.0 - nx * nx).max(0.0);
             let window = wx * wx * wy * wy;
-            let r2 = nx * nx * 2.4 + ny * ny * 3.8;
-            let glow = (1.0 + r2 * 2.6).powf(-2.2) * window;
+            let r = (nx * nx + ny * ny) * 8.5;
+            let glow = (1.0 + r * 1.28).powf(-1.85) * window;
             let a = (glow * 255.0).clamp(0.0, 255.0) as u8;
-            let k = ((y * w + x) * 4) as usize;
+            let k = ((y * size + x) * 4) as usize;
             data[k] = 255;
             data[k + 1] = 255;
             data[k + 2] = 255;
@@ -344,8 +442,8 @@ fn build_halo_texture() -> Image {
     }
     Image::new(
         bevy::render::render_resource::Extent3d {
-            width: w,
-            height: h,
+            width: size,
+            height: size,
             depth_or_array_layers: 1,
         },
         bevy::render::render_resource::TextureDimension::D2,
@@ -366,6 +464,7 @@ struct CulledControl {
     entity: Entity,
     s: f64,
     range: f64,
+    hide_in_film: bool,
 }
 
 struct MarkerItem {
@@ -402,13 +501,13 @@ struct ControlState {
     last_s: f64,
     last_bent: Vec<usize>,
     bulb_mats: [Handle<StandardMaterial>; 5],
-    halo_entity: Entity,
-    halo_mat: Handle<StandardMaterial>,
+    halo_entities: [Entity; 5],
+    halo_mats: [Handle<StandardMaterial>; 5],
     tape_mesh: Handle<Mesh>,
     tape_ties: [Vec3; 4],
     tape_clock: f32,
     last_lights: u8,
-    last_pass: Option<ReplayPass>,
+    last_pass: Option<(ReplayPass, bool)>,
     ready: bool,
 }
 
@@ -518,21 +617,46 @@ fn finalize_control_props(
     let survey = StageSurvey::build();
     let (mast_mesh, mut mast_mat) =
         extract_gltf_prim(&pending.start_control, &gltfs, &gltf_meshes, &gltf_materials, &meshes);
-    let (arrow_mesh, mut arrow_mat) =
+    let (mut arrow_mesh, mut arrow_mat) =
         extract_gltf_prim(&pending.arrow, &gltfs, &gltf_meshes, &gltf_materials, &meshes);
-    let (km_mesh, mut km_mat) =
+    let (mut km_mesh, mut km_mat) =
         extract_gltf_prim(&pending.km7, &gltfs, &gltf_meshes, &gltf_materials, &meshes);
     let (gate_mesh, mut gate_mat) =
         extract_gltf_prim(&pending.gate, &gltfs, &gltf_meshes, &gltf_materials, &meshes);
-    let (marker_mesh, mut marker_mat) =
+    let (mut marker_mesh, mut marker_mat) =
         extract_gltf_prim(&pending.marker, &gltfs, &gltf_meshes, &gltf_materials, &meshes);
-    let (marker_far_mesh, mut marker_far_mat) =
+    let (mut marker_far_mesh, mut marker_far_mat) =
         extract_gltf_prim(&pending.marker_far, &gltfs, &gltf_meshes, &gltf_materials, &meshes);
+
+    // Exact `control-hardware.ts:35-52` wet() PBR: dirty-foot vertex darkening, roughness remap
+    // `g * 0.69 + 0.088`, and thin wet clearcoat Fresnel sky sheen while keeping calibrated tones.
+    let apply_wet = |m: &mut StandardMaterial, imgs: &mut Assets<Image>| {
+        if let Some(ref mr) = m.metallic_roughness_texture.clone()
+            && let Some(remapped) = remap_wet_roughness(mr, imgs)
+        {
+            m.metallic_roughness_texture = Some(remapped);
+            m.perceptual_roughness = 1.0;
+        }
+        m.clearcoat = 0.35;
+        m.clearcoat_perceptual_roughness = 0.22;
+    };
+    apply_wet(&mut mast_mat, &mut images);
+    apply_wet(&mut arrow_mat, &mut images);
+    apply_wet(&mut km_mat, &mut images);
+    apply_wet(&mut gate_mat, &mut images);
+    apply_wet(&mut marker_mat, &mut images);
+    apply_wet(&mut marker_far_mat, &mut images);
+
+    let marker_lens_near = marker_lens_mesh(&marker_mesh);
+    let marker_lens_far = marker_lens_mesh(&marker_far_mesh);
+    bake_dirty_foot(&mut arrow_mesh, 0.5);
+    bake_dirty_foot(&mut km_mesh, 0.5);
+    bake_dirty_foot(&mut marker_mesh, 0.49976);
+    bake_dirty_foot(&mut marker_far_mesh, 0.49976);
 
     // Match ref_captures/{title,racing_bonnet,racing_chase}.png:
     // mid-light weathered steel gantry (~#858d90) and crisp vivid crimson/white marker posts.
     mast_mat.base_color = Color::srgb(0.76, 0.78, 0.80);
-    mast_mat.perceptual_roughness = 0.46;
     mast_mat.metallic = 0.35;
     arrow_mat.base_color = Color::srgb(0.84, 0.82, 0.80);
     arrow_mat.emissive = LinearRgba::rgb(0.05, 0.05, 0.045);
@@ -543,11 +667,9 @@ fn finalize_control_props(
     gate_mat.base_color = Color::srgb(0.46, 0.46, 0.46);
     marker_mat.base_color = Color::srgb(0.92, 0.90, 0.90);
     marker_mat.metallic = 0.12;
-    marker_mat.perceptual_roughness = 0.48;
     marker_mat.emissive = LinearRgba::BLACK;
     marker_far_mat.base_color = Color::srgb(0.92, 0.90, 0.90);
     marker_far_mat.metallic = 0.12;
-    marker_far_mat.perceptual_roughness = 0.48;
     marker_far_mat.emissive = LinearRgba::BLACK;
 
     let root = commands
@@ -560,18 +682,30 @@ fn finalize_control_props(
         .id();
 
     let mut controls = Vec::new();
-    let base_arch = arch_mesh(&mast_mesh);
+    let mut base_arch = arch_mesh(&mast_mesh);
+    bake_dirty_foot(&mut base_arch, 0.31226);
     let mast_mat_h = materials.add(mast_mat.clone());
     let arrow_mat_h = materials.add(arrow_mat);
     let arrow_mesh_h = meshes.add(arrow_mesh);
     let km_mat_h = materials.add(km_mat);
     let km_mesh_h = meshes.add(km_mesh);
-    let gate_timber_h = meshes.add(gate_timber_mesh(&gate_mesh));
+    let mut gate_timber = gate_timber_mesh(&gate_mesh);
+    bake_dirty_foot(&mut gate_timber, 0.16382);
+    let gate_timber_h = meshes.add(gate_timber);
     let gate_mat_h = materials.add(gate_mat);
     let marker_mesh_h = meshes.add(marker_mesh.clone());
     let marker_mat_h = materials.add(marker_mat);
     let marker_far_mesh_h = meshes.add(marker_far_mesh);
     let marker_far_mat_h = materials.add(marker_far_mat);
+    // Exact `control-points.ts:76-77` retro-reflective white lens emissive on verge marker posts.
+    let marker_lens_near_h = meshes.add(marker_lens_near);
+    let marker_lens_far_h = meshes.add(marker_lens_far);
+    let marker_lens_mat_h = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.92, 0.94, 0.95),
+        emissive: LinearRgba::rgb(0.47, 0.51, 0.52),
+        perceptual_roughness: 0.25,
+        ..default()
+    });
 
     let banner_front = meshes.add(build_banner_quad(0.956, 0.1367, 0.032, true));
     let banner_back = meshes.add(build_banner_quad(0.956, 0.1367, -0.032, false));
@@ -679,6 +813,7 @@ fn finalize_control_props(
                     entity: e,
                     s: prop.point.s,
                     range: 169.0,
+                    hide_in_film: matches!(prop.kind, PropKind::Start | PropKind::Split),
                 });
             }
             PropKind::Km | PropKind::Arrow => {
@@ -715,6 +850,7 @@ fn finalize_control_props(
                     entity: e,
                     s: prop.point.s,
                     range: 122.0,
+                    hide_in_film: false,
                 });
             }
             PropKind::Gate => {
@@ -791,38 +927,50 @@ fn finalize_control_props(
                     entity: e,
                     s: p.s,
                     range: 125.0,
+                    hide_in_film: false,
                 });
             }
             _ => {}
         }
     }
 
-    // Starter repeater lights at (s=11, d=4.45)
-    let starter_m_h = meshes.add(starter_mesh(&mast_mesh));
-    let bulb_mesh_h = meshes.add(Sphere::new(0.0155));
+    // Starter repeater lights at (s=11, d=4.45) — 5 procedural core/rim lenses (layer 0+29 for road
+    // puddle reflections) + 5 per-bulb additive halos (layer 0 only per control-hardware.ts:118).
+    let mut starter_m = starter_mesh(&mast_mesh);
+    bake_dirty_foot(&mut starter_m, 0.31226);
+    let starter_m_h = meshes.add(starter_m);
+    let lens_tex = images.add(build_starter_lens_texture());
+    let bulb_mesh_h = meshes.add(build_banner_quad(0.046, 0.046, 0.0, true));
     let bulb_mats = std::array::from_fn(|_| {
         materials.add(StandardMaterial {
-            base_color: Color::srgb(0.04, 0.03, 0.03),
+            base_color: Color::linear_rgba(0.04, 0.03, 0.03, 0.0),
+            base_color_texture: Some(lens_tex.clone()),
             emissive: LinearRgba::BLACK,
-            perceptual_roughness: 0.2,
+            unlit: true,
+            fog_enabled: false,
+            alpha_mode: AlphaMode::Blend,
+            double_sided: true,
+            cull_mode: None,
             ..default()
         })
     });
-    let halo_tex = images.add(build_halo_texture());
-    let halo_mesh_h = meshes.add(build_banner_quad(0.42, 0.166, 0.071, true));
-    let halo_mat_h = materials.add(StandardMaterial {
-        base_color: Color::linear_rgba(0.0, 0.0, 0.0, 0.0),
-        base_color_texture: Some(halo_tex),
-        emissive: LinearRgba::BLACK,
-        unlit: true,
-        fog_enabled: false,
-        alpha_mode: AlphaMode::Add,
-        double_sided: true,
-        cull_mode: None,
-        ..default()
+    let halo_tex = images.add(build_bulb_halo_texture());
+    let halo_mesh_h = meshes.add(build_banner_quad(0.115, 0.115, 0.0, true));
+    let halo_mats = std::array::from_fn(|_| {
+        materials.add(StandardMaterial {
+            base_color: Color::linear_rgba(0.0, 0.0, 0.0, 0.0),
+            base_color_texture: Some(halo_tex.clone()),
+            emissive: LinearRgba::BLACK,
+            unlit: true,
+            fog_enabled: false,
+            alpha_mode: AlphaMode::Add,
+            double_sided: true,
+            cull_mode: None,
+            ..default()
+        })
     });
     let mut starter_entity = Entity::PLACEHOLDER;
-    let mut halo_entity = Entity::PLACEHOLDER;
+    let mut halo_entities = [Entity::PLACEHOLDER; 5];
     let starter_pt = survey.point(11.0, 4.45);
     commands.entity(root).with_children(|parent| {
         starter_entity = parent
@@ -847,19 +995,21 @@ fn finalize_control_props(
                         arm.spawn((
                             Mesh3d(bulb_mesh_h.clone()),
                             MeshMaterial3d(bulb_mats[i].clone()),
-                            Transform::from_xyz(0.036, 0.04735, -bz),
-                        ));
-                    }
-                    halo_entity = arm
-                        .spawn((
-                            Name::new("SS4 • rain scatter"),
-                            Mesh3d(halo_mesh_h),
-                            MeshMaterial3d(halo_mat_h.clone()),
-                            Transform::from_xyz(0.0, 0.04735, -0.2964),
-                            Visibility::Hidden,
+                            Transform::from_xyz(0.0415, 0.04735, -bz),
                             NotShadowCaster,
-                        ))
-                        .id();
+                            RenderLayers::layer(0).with(29),
+                        ));
+                        halo_entities[i] = arm
+                            .spawn((
+                                Name::new("SS4 • rain scatter"),
+                                Mesh3d(halo_mesh_h.clone()),
+                                MeshMaterial3d(halo_mats[i].clone()),
+                                Transform::from_xyz(0.070 + i as f32 * 0.0004, 0.04735, -bz),
+                                Visibility::Hidden,
+                                NotShadowCaster,
+                            ))
+                            .id();
+                    }
                 });
             })
             .id();
@@ -868,10 +1018,13 @@ fn finalize_control_props(
         entity: starter_entity,
         s: 11.0,
         range: 88.0,
+        hide_in_film: false,
     });
 
     // Four stock wire fences matching `control-points.ts`
-    let strainer_h = meshes.add(strainer_mesh(&gate_mesh));
+    let mut strainer = strainer_mesh(&gate_mesh);
+    bake_dirty_foot(&mut strainer, 0.16382);
+    let strainer_h = meshes.add(strainer);
     let wood_mat_h = materials.add(StandardMaterial {
         base_color: Color::srgb(0.26, 0.26, 0.26),
         base_color_texture: mast_mat.base_color_texture.clone(),
@@ -918,6 +1071,7 @@ fn finalize_control_props(
             entity: fe,
             s: (start + end) * 0.5,
             range: 115.0,
+            hide_in_film: false,
         });
     }
 
@@ -948,6 +1102,15 @@ fn finalize_control_props(
                         Visibility::Hidden,
                         RenderLayers::layer(0).with(29),
                     ))
+                    .with_children(|p| {
+                        p.spawn((
+                            Mesh3d(marker_lens_near_h.clone()),
+                            MeshMaterial3d(marker_lens_mat_h.clone()),
+                            Transform::IDENTITY,
+                            NotShadowCaster,
+                            RenderLayers::layer(0).with(29),
+                        ));
+                    })
                     .id(),
             );
             far_entities.push(
@@ -959,6 +1122,15 @@ fn finalize_control_props(
                         Visibility::Hidden,
                         RenderLayers::layer(0).with(29),
                     ))
+                    .with_children(|p| {
+                        p.spawn((
+                            Mesh3d(marker_lens_far_h.clone()),
+                            MeshMaterial3d(marker_lens_mat_h.clone()),
+                            Transform::IDENTITY,
+                            NotShadowCaster,
+                            RenderLayers::layer(0).with(29),
+                        ));
+                    })
                     .id(),
             );
         }
@@ -977,8 +1149,8 @@ fn finalize_control_props(
         last_s: f64::INFINITY,
         last_bent: Vec::new(),
         bulb_mats,
-        halo_entity,
-        halo_mat: halo_mat_h,
+        halo_entities,
+        halo_mats,
         tape_mesh: tape_mesh_h,
         tape_ties,
         tape_clock: -1.0,
@@ -991,10 +1163,12 @@ fn finalize_control_props(
 #[allow(clippy::too_many_arguments)]
 fn update_control_props(
     state: Option<ResMut<ControlState>>,
+    car_ov: Option<Res<CarViewOverride>>,
+    mode: Option<Res<State<GameMode>>>,
     car: Res<CarState>,
     session: Res<SessionState>,
     settings: Res<Settings>,
-    pass: Res<ReplayPass>,
+    rig: Res<CameraRigState>,
     mut root_q: Query<&mut Visibility, With<ControlPropsRoot>>,
     mut tf_vis_q: Query<(&mut Transform, &mut Visibility), Without<ControlPropsRoot>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
@@ -1007,9 +1181,12 @@ fn update_control_props(
         return;
     }
 
-    let active_pass = *pass;
-    let was_orbit = state.last_pass == Some(ReplayPass::Orbit);
-    let orbit = active_pass == ReplayPass::Orbit;
+    let active_pass = rig.effective_pass;
+    let orbit = active_pass == ReplayPass::Orbit
+        || rig.is_orbit
+        || car_ov.as_ref().and_then(|o| o.force_studio_orbit) == Some(true);
+    let pass_key = (active_pass, orbit);
+    let was_orbit = state.last_pass.map(|(_, o)| o) == Some(true);
     for mut v in &mut root_q {
         *v = if orbit {
             Visibility::Hidden
@@ -1018,14 +1195,15 @@ fn update_control_props(
         };
     }
     if orbit {
-        state.last_pass = Some(active_pass);
+        state.last_pass = Some(pass_key);
         return;
     }
 
-    // Distance cull major control groups
+    // Distance cull major control groups (hiding game-only start/split arches in Film mode).
+    let in_film = mode.is_some_and(|m| *m.get() == GameMode::Film);
     for c in &state.controls {
         if let Ok((_, mut vis)) = tf_vis_q.get_mut(c.entity) {
-            *vis = if (car.s - c.s).abs() < c.range {
+            *vis = if (!in_film || !c.hide_in_film) && (car.s - c.s).abs() < c.range {
                 Visibility::Inherited
             } else {
                 Visibility::Hidden
@@ -1035,50 +1213,42 @@ fn update_control_props(
 
     // Update starter repeater lamps & rain scatter halo
     let lights = session.lights;
-    if lights != state.last_lights || state.last_pass != Some(active_pass) {
+    if lights != state.last_lights || state.last_pass != Some(pass_key) {
         state.last_lights = lights;
-        state.last_pass = Some(active_pass);
+        state.last_pass = Some(pass_key);
         let go = lights >= 6;
         let lit_color = if go {
             LinearRgba::rgb(0.012, 1.19, 0.085)
         } else {
             LinearRgba::rgb(2.07, 0.008, 0.003)
         };
-        let mut lit_count = 0usize;
         for i in 0..5 {
             let on = go || (lights as usize) > i;
-            if on {
-                lit_count += 1;
-            }
             if let Some(mut m) = materials.get_mut(&state.bulb_mats[i]) {
-                m.emissive = if on { lit_color } else { LinearRgba::BLACK };
+                // `unlit: true` reads `base_color * base_color_texture` directly in HDR linear space.
+                m.emissive = LinearRgba::BLACK;
                 m.base_color = if on {
-                    Color::linear_rgb(
-                        (lit_color.red * 0.55).min(1.0),
-                        (lit_color.green * 0.55).min(1.0),
-                        (lit_color.blue * 0.55).min(1.0),
-                    )
+                    Color::linear_rgba(lit_color.red, lit_color.green, lit_color.blue, 1.0)
                 } else {
-                    Color::srgb(0.04, 0.03, 0.03)
+                    Color::linear_rgba(0.04, 0.03, 0.03, 0.0)
                 };
             }
-        }
-        if let Some(mut hm) = materials.get_mut(&state.halo_mat) {
-            let gain = lit_count as f32 / 5.0;
-            hm.emissive = LinearRgba::BLACK;
-            hm.base_color = Color::linear_rgba(
-                (lit_color.red * 0.35).min(0.8),
-                (lit_color.green * 0.35).min(0.8),
-                (lit_color.blue * 0.35).min(0.8),
-                0.16 * gain,
-            );
-        }
-        if let Ok((_, mut vis)) = tf_vis_q.get_mut(state.halo_entity) {
-            *vis = if lights > 0 && active_pass == ReplayPass::Regular {
-                Visibility::Visible
-            } else {
-                Visibility::Hidden
-            };
+            if let Some(mut hm) = materials.get_mut(&state.halo_mats[i]) {
+                hm.emissive = LinearRgba::BLACK;
+                hm.base_color = if on {
+                    // AlphaMode::Add premultiplies RGB by alpha (0.175 matches control-hardware.ts:108).
+                    Color::linear_rgba(lit_color.red, lit_color.green, lit_color.blue, 0.175)
+                } else {
+                    Color::linear_rgba(0.0, 0.0, 0.0, 0.0)
+                };
+            }
+            if let Ok((_, mut vis)) = tf_vis_q.get_mut(state.halo_entities[i]) {
+                *vis = if on && active_pass == ReplayPass::Regular {
+                    Visibility::Visible
+                } else {
+                    Visibility::Hidden
+                };
+            }
         }
     }
 
